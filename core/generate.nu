@@ -153,13 +153,16 @@ export def scan-ancestors [workspace_root: string, here: string] {
 }
 
 # read-project reads the project a bayt.cue declares, or null for one that
-# declares none. A sibling bayt.json is the project value itself (pronto's
-# build seat exports it; the bayt.cue stub only embeds it) — read it
-# directly. File-mode `cue export` has no module context, so the stub's
-# @embed cannot resolve there.
+# declares none. A sibling bayt.json is the project value itself — open it
+# when present. A bayt.cue declaring `_baytJson: true` delegates its project
+# to sibling bayt.json, so a missing bayt.json must fail loudly instead of
+# being skipped as a schema-only file.
 def read-project [path: string]: nothing -> any {
 	let json_path = ($path | path dirname | path join "bayt.json")
 	if ($json_path | path exists) { return (open $json_path) }
+	if (open --raw $path | lines | any {|l| ($l | str trim) == "_baytJson: true" }) {
+		error make {msg: $"bayt: ($path) declares _baytJson: true but sibling ($json_path) is missing"}
+	}
 	let r = (do { run-cue export $path -e '{name: project.name, dir: project.dir, targets: project.targets}' --out json } | complete)
 	if $r.exit_code != 0 {
 		# A bayt.cue with no `project` defines schemas (a stack or a
@@ -505,9 +508,8 @@ def write-render-driver [bayt_cue: string] {
 def pass2 [bayt_cue: string, dep_manifests: record] {
 	write-render-driver $bayt_cue
 	let driver = ($bayt_cue | path dirname | path join ".bayt" "render.cue")
-	# As in scan-projects: a sibling bayt.json is the project value, and
-	# file-mode `cue export` cannot resolve the stub's @embed — inject the
-	# value as `project` and render from the driver alone.
+	# As in scan-projects: a sibling bayt.json is the project value — inject it
+	# as `project` and render from the driver alone.
 	let json_path = ($bayt_cue | path dirname | path join "bayt.json")
 	let base = {depManifestsIn: $dep_manifests, runtimeIn: ($env.BAYT_RUNTIME_DIR? | default ""), moduleIn: (workspace-module ($bayt_cue | path dirname))}
 	let r = if ($json_path | path exists) {
