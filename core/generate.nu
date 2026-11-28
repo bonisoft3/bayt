@@ -95,15 +95,26 @@ def workspace-files [workspace_root: string]: nothing -> list<string> {
 # One read, not one per consumer: `cue export` costs ~40 ms here but the
 # pass-2 render costs seconds, so keep work out of pass 2, not out of here.
 export def scan-projects [workspace_root: string] {
-	# Drop bayt's own package + stacks files: they share the bayt.cue name
-	# but define schemas, not projects. Anchor repo-relative paths to
-	# workspace_root so the downstream `cue export` works from any cwd.
-	let rel_paths = (workspace-files $workspace_root
-		| where ($it | str ends-with "/bayt.cue") or ($it | str ends-with "\\bayt.cue") or $it == "bayt.cue"
+	# Drop bayt's own package + stacks files and nested standalone CUE modules
+	# (separate cue.mod/module.cue, excluding staged .mirror/cue.mod), which
+	# belong to their own workspace. Anchor repo-relative paths to
+	# workspace_root so downstream `cue export` works from any cwd.
+	let all_files = (workspace-files $workspace_root | each { |p| $p | str replace --all '\' '/' })
+	let nested_mods = ($all_files
+		| where ($it | str ends-with "/cue.mod/module.cue")
+		| where not ($it | str ends-with "/.mirror/cue.mod/module.cue")
+		| where not ($it == ".mirror/cue.mod/module.cue")
+		| each { |p| $p | str replace --regex '/cue\.mod/module\.cue$' '' }
+		| uniq
+	)
+	let rel_paths = ($all_files
+		| where ($it | str ends-with "/bayt.cue") or $it == "bayt.cue"
 		| where not ($it | str starts-with "plugins/bayt/core/")
-		| where not ($it | str starts-with "plugins/bayt/core\\")
 		| where not ($it | str starts-with "plugins/bayt/stacks/")
-		| where not ($it | str starts-with "plugins/bayt/stacks\\")
+		| where { |p|
+			let dir = if $p == "bayt.cue" { "." } else { $p | str replace --regex '/bayt\.cue$' '' }
+			not ($nested_mods | any { |m| $dir == $m or ($dir | str starts-with $"($m)/") })
+		}
 		| each { |p| $workspace_root | path join $p }
 	)
 	# The cue stub installs on its first run; concurrent first runs race that
