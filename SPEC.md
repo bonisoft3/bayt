@@ -203,7 +203,8 @@ default fail generation; containers each have their own network. A port without
 `${<VAR>:-<n>}:<port>`, `<n>` as above. Its variable is sourced as a secret's
 is: `publish: true` takes the derived `<TARGET>_<NAME>_PORT`, the one a host
 process's port moves by; `publish: {environment: V}` takes one the declaring
-project names. Only the project's root compose publishes it, merging
+project names. `address` binds it on that host address alone, as `127.0.0.1` keeps
+a service to whoever sits at the host. Only the project's root compose publishes it, merging
 `.bayt/compose.bayt.ports.yaml` over the federation root: what a person brings
 up binds it, while a closure (integrate's), which includes fragments, keeps it
 private, as is every port without `publish`. A bare `${<VAR>}` in the project's

@@ -1627,11 +1627,13 @@ _copyParents: {
 				if r.env_file != _|_ {env_file: r.env_file}
 				if len(r.ports) > 0 {ports: r.ports}
 				if len(r.volumes) > 0 {volumes: r.volumes}
+				if r.volumes_from != _|_ {volumes_from: r.volumes_from}
 				if len(_dependsOn) > 0 {depends_on: (_restartOnHealthy & {in: _dependsOn}).out}
 				if r.network_mode != _|_ {network_mode: r.network_mode}
 				if r.networks != _|_ {networks: r.networks}
 				if r.extra_hosts != _|_ {extra_hosts: r.extra_hosts}
 				if r.pull_policy != _|_ {pull_policy: r.pull_policy}
+				if r.platform != _|_ {platform: r.platform}
 				if r.container_name != _|_ {container_name: r.container_name}
 				if r.restart != _|_ {restart: r.restart}
 				if r.working_dir != _|_ {working_dir: r.working_dir}
@@ -1917,10 +1919,11 @@ _copyParents: {
 			let _svcPorts = {
 				for n, t in _manifest.files if t.expose != _|_ for p, e in t.expose if e.publish != _|_ {
 					let _v = (_publishVar & {target: n, name: p, port: e}).out
+					let _a = [if e.address != _|_ {"\(e.address):"}, ""][0]
 					((_svcName & {pn: _project.name, tn: n}).out): {
-						"\(p)": "\(_published[_v]):\(e.port)"
+						"\(p)": "\(_a)\(_published[_v]):\(e.port)"
 						if e.udp != _|_ if e.udp {
-							"\(p)_udp": "\(_published[_v]):\(e.port)/udp"
+							"\(p)_udp": "\(_a)\(_published[_v]):\(e.port)/udp"
 						}
 					}
 				}

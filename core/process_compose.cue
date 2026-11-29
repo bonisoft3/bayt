@@ -35,6 +35,9 @@ import (
 	// the derived `<TARGET>_<NAME>_PORT`, `{environment: V}` names one
 	// (SPEC.md, Published ports).
 	publish?: true | close({environment: =~"^[A-Za-z_][A-Za-z0-9_]*$"})
+	// The host address a published port binds, every address unset: an IPv4
+	// dotted quad or a bracketed IPv6 literal, as compose's port syntax takes it.
+	address?: =~"^(((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])|\\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\\])$"
 }
 
 // The host variable a published port binds under.

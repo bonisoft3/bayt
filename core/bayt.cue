@@ -738,6 +738,9 @@ noop: #cmd & {
 	env_file?: string | [...(string | {path: string, required?: bool})]
 	ports:     [...string]
 	volumes:   [...string]
+	// Another service's volumes, mounted at their own paths: `<service>` or
+	// `<service>:ro`.
+	volumes_from?: [...string]
 	// Compose-spec long form: map keyed by service name with per-dep
 	// config (typically `{condition: "service_healthy"}`). Bayt
 	// passes this through verbatim and auto-mirrors keys as
@@ -755,6 +758,7 @@ noop: #cmd & {
 	}
 	extra_hosts?:    [...string]
 	pull_policy?:    string
+	platform?:       string
 	container_name?: string
 	restart?:        string
 	working_dir?:    string

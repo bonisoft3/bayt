@@ -1014,6 +1014,30 @@ _d27_derived_dc: (#dockerComposeGen & {project: _d27_derived, depManifests: {}})
 _d27_derived_dc: compose: ports: services: "d27-door": ports: ["${DOOR_TLS_PORT:-\(_d27_port)}:8443"]
 _d27_derived_dc: compose: files: door: services: "d27-door": environment: ORIGIN: "https://localhost:${DOOR_TLS_PORT:-\(_d27_port)}"
 
+// `address` binds the published port on that host address alone: a service
+// for whoever sits at the host, and for no one its network reaches. Its
+// image's base publishes one platform, which the service runs as.
+_d27_loopback: #project & {
+	name: "d27"
+	dir:  "d27"
+	targets: "door": {
+		cmd: "builtin": do: "true"
+		dockerfile: busybox
+		expose: tls:       {port: 8443, udp: true, publish: true, address: "127.0.0.1"}
+		compose: platform: "linux/amd64"
+	}
+}
+_d27_loopback_dc: (#dockerComposeGen & {project: _d27_loopback, depManifests: {}})
+_d27_loopback_dc: compose: files: door: services: "d27-door": platform: "linux/amd64"
+// An address is an IP literal: a host name, a port or a bare IPv6 one is refused.
+_d27_v4:      (#port & {port: 1, address: "10.0.0.255"}).address & "10.0.0.255"
+_d27_v6:      (#port & {port: 1, address: "[::1]"}).address & "[::1]"
+_d27_name:    ((#port & {port: 1, address: "localhost"}).address == _|_) & true
+_d27_v4_bad:  ((#port & {port: 1, address: "127.0.0.256"}).address == _|_) & true
+_d27_v4_port: ((#port & {port: 1, address: "127.0.0.1:80"}).address == _|_) & true
+_d27_v6_bare: ((#port & {port: 1, address: "::1"}).address == _|_) & true
+_d27_loopback_dc: compose: ports: services: "d27-door": ports: ["127.0.0.1:${DOOR_TLS_PORT:-\(_d27_port)}:8443", "127.0.0.1:${DOOR_TLS_PORT:-\(_d27_port)}:8443/udp"]
+
 // The repo's module path and the discriminator each move the default: two
 // repos' projects of one name, or two that collide, separate.
 _d27_id:      (_d27 & {_module: "example.org/repo"})._portIdentity & "example.org/repo/d27"
