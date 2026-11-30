@@ -851,16 +851,18 @@ pnpmWorkspace: bayt.#project & {
 					// --frozen-lockfile validates the entire workspace
 					// topology against the lockfile, even with --filter,
 					// so every member listed in pnpm-workspace.yaml must
-					// exist on disk. Staging them here means consumer
-					// projects' setup targets get them via the FROM
-					// chain — no per-project preamble COPYs needed
-					// (which would fail anyway, since each project's
-					// build context is its own dir, not the monorepo
-					// root). node_modules stays out via .dockerignore
-					// (container) and the outs exclude below (host CAS);
-					// srcs need neither — host fingerprinting is
+					// exist on disk. patchedDependencies also requires every
+					// patch file referenced in pnpm-workspace.yaml on disk.
+					// Staging them here means consumer projects' setup
+					// targets get them via the FROM chain — no per-project
+					// preamble COPYs needed (which would fail anyway, since
+					// each project's build context is its own dir, not the
+					// monorepo root). node_modules stays out via
+					// .dockerignore (container) and the outs exclude below
+					// (host CAS); srcs need neither — host fingerprinting is
 					// git-scoped and never sees ignored trees.
 					"**/package.json",
+					"**/*.patch",
 				],
 			])
 			outs: globs: _srcs.globs
