@@ -148,6 +148,7 @@ def main [] {
 	$failed = $failed + (export-pass "multi-copy and multi-cmd render" [...$core "-e" "_d31_render"])
 	$failed = $failed + (eval-pass "stacks/sayt" $sayt)
 	$failed = $failed + (export-pass "sayt.go two-phase render" [...$sayt "-e" "_go1_render"])
+	$failed = $failed + (export-pass "sayt.go bakeBuildCache render" [...$sayt "-e" "_go_bake_checks"])
 	$failed = $failed + (eval-pass "stacks/go" $go)
 	$failed = $failed + (eval-pass "stacks/mise" $mise)
 	$failed = $failed + (eval-pass "stacks/deno" $deno)

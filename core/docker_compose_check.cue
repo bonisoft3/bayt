@@ -1179,3 +1179,12 @@ _d32_bayt:            strings.Contains(_d32_df, "FROM scratch AS build_bayt\nCOP
 _d32_ctxs:            strings.Contains(_d32_df, "ARG BAYT_CLAMP=1\nRUN if") & true
 _d32_ctxs_clean:      strings.Contains(strings.Split(_d32_df, "FROM scratch AS build_srcs")[0], "COPY --from=d32-setup_srcs") & false
 _d32_bayt_ctxs_clean: strings.Contains(strings.Split(strings.Split(_d32_df, "FROM scratch AS build_srcs")[1], "FROM scratch AS build_bayt")[0], "COPY --from=d32-setup_bayt") & false
+
+// --- D33: cache mount `sharing` defaults to the scope diagonal and accepts
+// explicit overrides (`shared`/`locked`/`private`) for flock-safe toolchains.
+_d33_target_def: (_mount & {m: {type: "cache", target: "/c", scope: "target", required: false}, project: "p", name: "t"}).out &
+	"--mount=type=cache,target=/c,id=p-t:/c,sharing=locked"
+_d33_proj_shared: (_mount & {m: {type: "cache", target: "/c", scope: "project", sharing: "shared", required: false}, project: "p", name: "t"}).out &
+	"--mount=type=cache,target=/c,id=p:/c,sharing=shared"
+_d33_global_locked: (_mount & {m: {type: "cache", target: "/c", scope: "global", sharing: "locked", required: false}, project: "p", name: "t"}).out &
+	"--mount=type=cache,target=/c,id=/c,sharing=locked"

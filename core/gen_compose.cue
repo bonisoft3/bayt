@@ -85,6 +85,7 @@ _mount: {
 		"",
 	][0]
 	let _sharing = [
+		if m.type == "cache" if m.sharing != _|_ {m.sharing},
 		if m.type == "cache" {{
 			target:  "locked"
 			project: "locked"
@@ -416,7 +417,7 @@ _copyParents: {
 		][0]
 
 		// Mount-flag prefix combines target mounts + cmd mounts + inject mounts + network.
-		let _allMountStrs = list.Concat([_mountStrs, _injectMountStrs, extraMounts])
+		let _allMountStrs = (_uniqStrings & {in: list.Concat([_mountStrs, _injectMountStrs, extraMounts])}).out
 		let _net = [
 			if c.dockerfile != _|_ && c.dockerfile.network != _|_ && (c.dockerfile.network & ("none" | "host")) != _|_ {
 				["--network=\(c.dockerfile.network)"]
@@ -794,7 +795,7 @@ _copyParents: {
 
 		_runs: list.Concat([
 			if t.dockerfile.incremental && _incrementalExecution {
-				let _allMounts = list.Concat([[_baytCacheMountStr], _targetMountStrs, _cmdMountStrs])
+				let _allMounts = (_uniqStrings & {in: list.Concat([[_baytCacheMountStr], _targetMountStrs, _cmdMountStrs])}).out
 				let _mountStr = [if len(_allMounts) > 0 {strings.Join(_allMounts, " ") + " "}, ""][0]
 				if len(t.cmds) == 1 {
 					[(_runLine & {

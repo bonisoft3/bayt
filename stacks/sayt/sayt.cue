@@ -470,42 +470,50 @@ gradle: bayt.#project & {
 // plus a non-verb `deps` target that materializes the module closure
 // (Go.modDownload) as a layer on the setup chain. Setup churn re-keys
 // the layer, and that's fine: the re-run hits the warm cache mount.
-go: bayt.#project & {
-	activate: *"mise x --" | string
-	targets: {
-		"setup": *(Mise.install & {
-			srcs: globs: Mise.installFiles.globs
-			outs: globs: list.Concat([Mise.installFiles.globs, [".task/bayt/setup.hash"]])
-			taskfile: setup.taskfile
-			deps:     setup.deps
-		}) | null
-		"doctor": *(doctor & Mise.doctor) | null
-		"deps": *(Go.modDownload & Mise.exec & {
-			deps: *[] | [...string]
-			taskfile: run: "when_changed"
-			dockerfile: from: ref: ":setup"
-		}) | null
-		// Consumers list `deps: [":setup", ":deps:outs", …]` themselves —
-		// a second disjunction default here would collide with the build
-		// fragment's. The `:outs` view COPYs the closure without a task
-		// edge: in-container chains must not re-run the download, and on
-		// the host go's native auto-download fills .gomodcache.
-		"build": *(build & Mise.exec & Go.build & bayt.incremental & {
-			dockerfile: from: ref: ":setup"
-		}) | null
-		"test":   *(test & Mise.exec & Go.test) | null
-		"launch": *(launch & Mise.exec & Go.run) | null
-		"integrate": *(integrate & Mise.exec & Go.integrationTest & {
-			dockerfile: from: ref: ":build"
-		}) | null
-		// release carries no toolchain opinion: go deployables are image
-		// shapes the leaf provides (FROM + epilogue COPY of the binary).
-		"release":  *(release & Mise.exec) | null
-		"verify":   *(verify & Mise.exec & Go.vet) | null
-		"generate": *(generate & configSrcs & {cmd: "builtin": do: *"bayt generate" | string}) | null
-		"lint":     *(lint & {cmd: "builtin": do: *"sayt --script rulemap.nu lint" | string}) | null
+// `bakeBuildCache` opts `build` into materializing GOCACHE into
+// `.gobuildcache` (OCI layer).
+#go: {
+	let _bake = bakeBuildCache
+	bakeBuildCache: *false | bool
+	out: bayt.#project & {
+		activate: *"mise x --" | string
+		targets: {
+			"setup": *(Mise.install & {
+				srcs: globs: Mise.installFiles.globs
+				outs: globs: list.Concat([Mise.installFiles.globs, [".task/bayt/setup.hash"]])
+				taskfile: setup.taskfile
+				deps:     setup.deps
+			}) | null
+			"doctor": *(doctor & Mise.doctor) | null
+			"deps": *(Go.modDownload & Mise.exec & {
+				deps: *[] | [...string]
+				taskfile: run: "when_changed"
+				dockerfile: from: ref: ":setup"
+			}) | null
+			// Consumers list `deps: [":setup", ":deps:outs", …]` themselves —
+			// a second disjunction default here would collide with the build
+			// fragment's. The `:outs` view COPYs the closure without a task
+			// edge: in-container chains must not re-run the download, and on
+			// the host go's native auto-download fills .gomodcache.
+			"build": *(build & Mise.exec & (Go.#build & {"bakeBuildCache": _bake}).out & bayt.incremental & {
+				dockerfile: from: ref: ":setup"
+			}) | null
+			"test":   *(test & Mise.exec & Go.test) | null
+			"launch": *(launch & Mise.exec & Go.run) | null
+			"integrate": *(integrate & Mise.exec & Go.integrationTest & {
+				dockerfile: from: ref: ":build"
+			}) | null
+			// release carries no toolchain opinion: go deployables are image
+			// shapes the leaf provides (FROM + epilogue COPY of the binary).
+			"release":  *(release & Mise.exec) | null
+			"verify":   *(verify & Mise.exec & Go.vet) | null
+			"generate": *(generate & configSrcs & {cmd: "builtin": do: *"bayt generate" | string}) | null
+			"lint":     *(lint & {cmd: "builtin": do: *"sayt --script rulemap.nu lint" | string}) | null
+		}
 	}
 }
+
+go: (#go).out
 
 // sayt.uv — python project on uv, shaped like sayt.go: a non-verb
 // `deps` target materializes the locked environment (Uv.sync) as a

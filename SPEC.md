@@ -32,6 +32,8 @@ from the target and merged at evaluation. Keyed entries (`defaultGlobs`,
 `defaultPreamble`, `cmd`) let another stack or the project add, reorder by
 `priority` or delete with `null`.
 
+`#dockerfile.#mount` carries `type`, `target`, `scope` (`"target" | "project" | "global"`), and an optional `sharing` (`"locked" | "shared" | "private"`). When omitted, `sharing` follows the `scope` diagonal (`target`/`project` $\to$ `locked`, `global` $\to$ `shared`); flock-safe toolchains (`GOCACHE`, `GOMODCACHE`) set `sharing: "shared"` explicitly even under narrower scopes.
+
 ## `#cmd` and the three override levels
 
 ```cue

@@ -352,16 +352,16 @@ noop: #cmd & {
 	// (default) = per-(project,target); "project" = per-project (sibling
 	// targets); "global" = the bare target path (every project).
 	//
-	// Scope also fixes BuildKit's `sharing`, so there is one knob:
+	// Scope fixes the default BuildKit `sharing`, which `sharing` can override
+	// for flock-safe toolchains (`GOCACHE`/`GOMODCACHE`):
 	//
 	//   target  → locked   per-(project,target)
 	//   project → locked   a project's targets, serialized
 	//   global  → shared   every project, concurrent
 	//
-	// `global` is the only concurrent arm and carries a precondition: the
-	// store must verify its own content (mise, go, pnpm do). One
-	// that doesn't takes `project` — four parallel apt installs against a
-	// concurrent mount fail three times out of four, while a lock at global
+	// `shared` requires the store to verify its own content (mise, go, pnpm
+	// do). One that doesn't takes `locked` — four parallel apt installs against
+	// a concurrent mount fail three times out of four, while a lock at global
 	// scope would serialize every install in the monorepo.
 	//
 	// Secret/ssh mounts take `id` (the secret / key name).
@@ -373,6 +373,7 @@ noop: #cmd & {
 				type:     "cache"
 				target:   string
 				scope:    *"target" | "project" | "global"
+				sharing?: "locked" | "shared" | "private"
 				required: bool
 			})
 		}
