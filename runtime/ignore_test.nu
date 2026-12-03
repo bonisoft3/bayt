@@ -27,6 +27,8 @@ def main [] {
 	test_depth_one_base_overrides_root
 	test_to_regex_treats_dot_as_literal
 	test_unclosed_class_is_literal
+	test_angle_brackets_are_literal_not_word_boundaries
+	test_char_class_posix_leading_bracket_escapes_and_slash
 	test_lines_that_trim_to_nothing_are_dropped
 	test_docker_trailing_slash_is_not_dir_only
 
@@ -173,15 +175,19 @@ def test_leading_doublestar [] {
 	print "test a leading **/ matches at every depth..."
 	assert (hit "**/.omc" ".omc" --dir) "root level"
 	assert (hit "**/.omc" "a/b/.omc" --dir) "nested"
+	assert (hit "build/a**b.js" "build/axb.js") "embedded ** matches within one segment"
+	assert (not (hit "build/a**b.js" "build/a/nest/b.js")) "embedded ** does not cross / in gitignore"
+	assert ("build/a/nest/b.js" =~ (to-regex "build/a**b.js" "docker")) "embedded ** crosses / in dockerignore"
 }
 
-# compile-rules sorts bases by segment count, which gives root ("") and a
-# depth-1 base the same key — the deeper file must still win.
+# compile-rules sorts bases by segment count; `"" | split row "/"` has length 1
+# like `"guis"`, so root must explicitly take depth 0 even when passed after a
+# depth-1 base.
 def test_depth_one_base_overrides_root [] {
 	print "test a depth-1 ignore file overrides the root's..."
-	let all = (compile-rules ((parse-file "*.log" "") ++ (parse-file "!keep.log" "guis")))
+	let all = (compile-rules ((parse-file "!keep.log" "guis") ++ (parse-file "*.log" "")))
 	assert (ignored? "a/keep.log" false $all) "root rule still applies elsewhere"
-	assert (not (ignored? "guis/keep.log" false $all)) "deeper negation wins in its subtree"
+	assert (not (ignored? "guis/keep.log" false $all)) "deeper negation wins regardless of input order"
 }
 
 def test_to_regex_treats_dot_as_literal [] {
@@ -191,8 +197,60 @@ def test_to_regex_treats_dot_as_literal [] {
 }
 
 def test_unclosed_class_is_literal [] {
-	print "test an unclosed [ falls back to a literal bracket..."
-	assert (hit "file[0-9.txt" "file[0-9.txt") "unclosed class matches itself"
+	print "test malformed and reversed bracket classes match wildmatch..."
+	assert (not (hit "file[0-9.txt" "file[0-9.txt")) "unclosed class matches nothing"
+	assert (not (hit "file[0-9.txt" "file0.txt")) "unclosed class matches no digit"
+	assert (hit "file[z-a].txt" "filez.txt") "reversed range still matches its leading bound"
+	assert (not (hit "file[z-a].txt" "filea.txt")) "reversed range does not match trailing bound"
+	assert (not (hit "file[z-a].txt" "file[z-a].txt")) "reversed range does not fall back to literal brackets"
+	assert (hit "mix[z-ab].txt" "mixz.txt") "reversed range preserves leading bound alongside later items"
+	assert (hit "mix[z-ab].txt" "mixb.txt") "reversed range preserves later items"
+	assert (not (hit "neg[!z-a].txt" "negz.txt")) "negated reversed range excludes leading bound"
+	assert (hit "neg[!z-a].txt" "nega.txt") "negated reversed range admits trailing bound"
+	assert (not (hit "file[[:bogus:]].txt" "file[[:bogus:]].txt")) "unknown POSIX class matches nothing"
+	assert (not ("[o].txt" =~ (to-regex --literal-unclosed "[[:oops:]].txt"))) "unknown POSIX class stays invalid with --literal-unclosed"
+	assert ("draft[1.md" =~ (to-regex --literal-unclosed "draft[1.md")) "unclosed bracket matches literally with --literal-unclosed"
+	assert (not (hit "[[:word:]]" "q")) "non-wildmatch [:word:] matches nothing"
+	assert (not (hit "[[:ascii:]]" "q")) "non-wildmatch [:ascii:] matches nothing"
+	assert (not (hit "[[:^digit:]]" "q")) "non-wildmatch [:^digit:] matches nothing"
+	if (which git | is-not-empty) {
+		let fx = (fixture {
+			".gitignore": "file[0-9.txt\nfile[z-a].txt\nmix[z-ab].txt\nneg[!z-a].txt\nfile[[:bogus:]].txt\n[[:word:]]\n[[:ascii:]]\n[[:^digit:]]\n"
+			"file[0-9.txt": "x", "file0.txt": "x"
+			"file[z-a].txt": "x", "filez.txt": "x", "filea.txt": "x"
+			"mixz.txt": "x", "mixb.txt": "x", "mixa.txt": "x"
+			"negz.txt": "x", "nega.txt": "x"
+			"file[[:bogus:]].txt": "x", "q": "x"
+		})
+		^git -C $fx init -q
+		let root = (^git -C $fx rev-parse --show-toplevel | str trim)
+		assert equal (walk-scope $root "" "git" | sort) (walk-scope $root "" "git" --no-git | sort)
+		rm -rf $fx
+	}
+}
+
+# In fancy-regex, `\<` and `\>` are word-boundary assertions, not escaped literals.
+def test_angle_brackets_are_literal_not_word_boundaries [] {
+	print "test < and > match literally rather than as word boundaries..."
+	assert (hit "x<y" "x<y") "literal <"
+	assert (hit "x>y" "x>y") "literal >"
+	assert (not (hit "<b" "b")) "< must not match start of word"
+	assert (not (hit "a>" "a")) "> must not match end of word"
+}
+
+def test_char_class_posix_leading_bracket_escapes_and_slash [] {
+	print "test POSIX classes, leading ], escaped chars, and slash exclusion in [...]..."
+	assert (hit "f[[:digit:]].txt" "f7.txt") "[:digit:] matches digit"
+	assert (not (hit "f[[:digit:]].txt" "fa.txt")) "[:digit:] rejects alpha"
+	assert (hit "f[[:alpha:]].txt" "fa.txt") "[:alpha:] matches alpha"
+	assert (hit "f[]a].txt" "f].txt") "leading ] is literal"
+	assert (hit "f[]a].txt" "fa.txt") "member after leading ] matches"
+	assert (hit "f[!]].txt" "fa.txt") "negated leading ] matches other chars"
+	assert (not (hit "f[!]].txt" "f].txt")) "negated leading ] rejects ]"
+	assert (hit 'f[\]].txt' "f].txt") "backslash-escaped ] inside class"
+	assert (hit "a[!0-9]b" "axb") "negated class matches non-slash"
+	assert (not (hit "a[!0-9]b" "a/b")) "negated class must never cross /"
+	assert (not (hit "a[.-0]b" "a/b")) "range class must never cross /"
 }
 
 def test_lines_that_trim_to_nothing_are_dropped [] {
@@ -410,5 +468,28 @@ def test_isolated_enumeration_without_git_and_boundary_scopes [] {
     assert equal (walk-scope $root "./app" "git" --no-git) ["app/main.rs"]
     assert equal (walk-scope $root "app/../app" "git") ["app/main.rs"]
     assert equal ((enumerate-scopes-isolated $root ["./app" "app/../app"] "git").trees | get "app/../app") ["app/main.rs"]
+
+    if $nu.os-info.name == "windows" {
+        let dir = ($root | path join "a/b")
+        mkdir $dir
+        "one" | save ($dir | path join "shared.rs")
+        ^git -C $fx add .
+        assert equal (walk-scope $root 'a\b' "git") (walk-scope $root "a/b" "git")
+        assert equal (walk-scope $root 'a\b' "git" --no-git) (walk-scope $root "a/b" "git" --no-git)
+        let both = (enumerate-scopes $root ['a\b' "a/b"] "git")
+        assert equal ($both | get (['a\b'] | into cell-path)) ($both | get "a/b")
+    } else {
+        let bs_dir = ($root | path join 'a\b')
+        let slash_dir = ($root | path join "a/b")
+        mkdir $bs_dir $slash_dir
+        "bs" | save ($bs_dir | path join "only_bs.rs")
+        "sl" | save ($slash_dir | path join "only_slash.rs")
+        ^git -C $fx add .
+        assert equal (walk-scope $root 'a\b' "git") ['a\b/only_bs.rs']
+        assert equal (walk-scope $root 'a\b' "git" --no-git) ['a\b/only_bs.rs']
+        let both = (enumerate-scopes $root ['a\b' "a/b"] "git")
+        assert equal ($both | get (['a\b'] | into cell-path)) ['a\b/only_bs.rs']
+        assert equal ($both | get "a/b") ["a/b/only_slash.rs"]
+    }
     rm -rf $fx
 }

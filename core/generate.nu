@@ -82,11 +82,39 @@ def workspace-files [workspace_root: string]: nothing -> list<string> {
 		}
 	}
 	if not $in_repo { return (walk-scope ($workspace_root | path expand) --no-git) }
-	let listed = (do { cd $workspace_root; ^git ls-files --cached --others --exclude-standard } | complete)
+	let listed = (do { cd $workspace_root; ^git ls-files -z --cached --others --exclude-standard } | complete)
 	if $listed.exit_code != 0 {
 		error make {msg: $"bayt: cannot list the workspace's files at ($workspace_root): ($listed.stderr | str trim)"}
 	}
-	$listed.stdout | lines
+	if ($listed.stdout | describe) == "string" {
+		$listed.stdout | split row (char nul) | where { |p| not ($p | is-empty) }
+	} else {
+		let bayt_sfx = ("/bayt.cue" | into binary)
+		let mod_sfx = ("/cue.mod/module.cue" | into binary)
+		let items = (
+			$listed.stdout
+			| bytes split 0x[00]
+			| where { |b| ($b | bytes length) > 0 }
+			| each { |b|
+				# Prefix '/' so `decode utf-8` never strips a leading U+FEFF filename character as BOM.
+				let padded = ([0x[2f] $b] | bytes collect)
+				let s = (try { $padded | decode utf-8 } catch { "" })
+				if (($s | encode utf-8) == $padded) {
+					{ok: ($s | str substring 1..)}
+				} else if ($b | bytes ends-with $bayt_sfx) or ($b | bytes ends-with $mod_sfx) {
+					{bad: ($b | encode hex)}
+				} else {
+					null
+				}
+			}
+			| compact
+		)
+		let bad = ($items | where { |it| "bad" in ($it | columns) })
+		if ($bad | is-not-empty) {
+			error make {msg: $"bayt: workspace manifest path is not valid UTF-8: (($bad | first).bad)"}
+		}
+		$items | each { |it| $it.ok }
+	}
 }
 
 # scan-projects runs ONE parallel `cue export` per bayt.cue and returns
@@ -99,7 +127,11 @@ export def scan-projects [workspace_root: string] {
 	# (separate cue.mod/module.cue, excluding staged .mirror/cue.mod), which
 	# belong to their own workspace. Anchor repo-relative paths to
 	# workspace_root so downstream `cue export` works from any cwd.
-	let all_files = (workspace-files $workspace_root | each { |p| $p | str replace --all '\' '/' })
+	let all_files = if $nu.os-info.name == "windows" {
+		workspace-files $workspace_root | each { |p| $p | str replace --all '\' '/' }
+	} else {
+		workspace-files $workspace_root
+	}
 	let nested_mods = ($all_files
 		| where ($it | str ends-with "/cue.mod/module.cue")
 		| where not ($it | str ends-with "/.mirror/cue.mod/module.cue")
@@ -124,6 +156,32 @@ export def scan-projects [workspace_root: string] {
 	$rel_paths | par-each { |path| project-row $path $workspace_root } | compact
 }
 
+def _rel-native-under-ws [p: string, workspace_root: string]: nothing -> string {
+	let fmt = { |r: string| if ($r | str trim) == "" { "." } else if $nu.os-info.name == "windows" { scan-dir $r } else { $r } }
+	if ($p | path exists) and ($workspace_root | path exists) {
+		let p_exp = ($p | path expand)
+		let ws_exp = ($workspace_root | path expand)
+		let phys = (try { $p_exp | path relative-to $ws_exp } catch { null })
+		if $phys != null { return (do $fmt $phys) }
+		let p_lex = ($p | path expand --no-symlink)
+		let ws_lex = ($workspace_root | path expand --no-symlink)
+		for cand in [
+			[($p_lex) ($ws_lex)]
+			[($p_lex) ($ws_exp)]
+			[((($p_lex | path dirname | path expand) | path join ($p_lex | path basename))) ($ws_exp)]
+		] {
+			let rel = (try { ($cand | get 0) | path relative-to ($cand | get 1) } catch { null })
+			if $rel != null { return (do $fmt $rel) }
+		}
+		return (do $fmt ($p_lex | path relative-to $ws_lex))
+	}
+	scan-dir ($p | path relative-to $workspace_root)
+}
+
+def _rel-under-ws [p: string, workspace_root: string]: nothing -> string {
+	_rel-native-under-ws $p $workspace_root
+}
+
 def project-row [path: string, workspace_root: string] {
 	let p = (read-project $path)
 	if $p == null { null } else {
@@ -131,7 +189,7 @@ def project-row [path: string, workspace_root: string] {
 		# this workspace, it is placed where it sits, never at this root.
 		let rooted = ($p.dir == ".")
 		let dir_rel = if $rooted {
-			scan-dir ($path | path dirname | path relative-to $workspace_root)
+			_rel-under-ws ($path | path dirname) $workspace_root
 		} else if ($p.dir | str trim) == "" { "." } else { $p.dir }
 		{path: $path, name: $p.name, dir_rel: $dir_rel, targets: $p.targets, rooted: $rooted}
 	}
@@ -142,10 +200,11 @@ def project-row [path: string, workspace_root: string] {
 # contain `here`, and no outer ancestor can outrank a rooted inner one in root-for.
 export def scan-ancestors [workspace_root: string, here: string] {
 	let root_exp = ($workspace_root | path expand)
-	mut dir = ($here | path expand)
+	let start_rel = (_rel-under-ws $here $workspace_root)
+	mut dir = if $start_rel == "." { $root_exp } else { $root_exp | path join $start_rel }
 	mut rows = []
 	loop {
-		let rel = (scan-dir ($dir | path relative-to $root_exp))
+		let rel = (_rel-under-ws $dir $workspace_root)
 		let skip = (($rel | str starts-with "plugins/bayt/core/") or $rel == "plugins/bayt/core" or ($rel | str starts-with "plugins/bayt/stacks/") or $rel == "plugins/bayt/stacks")
 		let cue_path = if $rel == "." { $workspace_root | path join "bayt.cue" } else { $workspace_root | path join $rel "bayt.cue" }
 		if (not $skip) and ($cue_path | path exists) {
@@ -170,7 +229,7 @@ export def scan-ancestors [workspace_root: string, here: string] {
 # being skipped as a schema-only file.
 def read-project [path: string]: nothing -> any {
 	let json_path = ($path | path dirname | path join "bayt.json")
-	if ($json_path | path exists) { return (open $json_path) }
+	if ($json_path | path exists) { return (open --raw $json_path | from json) }
 	if (open --raw $path | lines | any {|l| ($l | str trim) == "_baytJson: true" }) {
 		error make {msg: $"bayt: ($path) declares _baytJson: true but sibling ($json_path) is missing"}
 	}
@@ -189,7 +248,7 @@ def read-project [path: string]: nothing -> any {
 # inferred, so a stale one fails here instead of writing a .bayt/ elsewhere.
 export def check-dirs [rows: table, workspace_root: string] {
 	for r in $rows {
-		let at = (scan-dir ($r.path | path dirname | path relative-to $workspace_root))
+		let at = (_rel-under-ws ($r.path | path dirname) $workspace_root)
 		if $at != $r.dir_rel {
 			error make {msg: $"bayt: ($r.name) declares dir ($r.dir_rel) but its bayt.cue sits at ($at) under ($workspace_root)"}
 		}
@@ -317,6 +376,13 @@ def _hash-header       [c: string]: nothing -> string { "# @generated by bayt fr
 def _slash-header      [c: string]: nothing -> string { "// @generated by bayt from bayt.cue — do not edit\n" + $c }
 def _json-header  [d: any]: nothing -> any { {_generated_from: "@generated by bayt from bayt.cue — do not edit"} | merge $d }
 
+# YAML 1.1 / yaml.v3 readers (go-task, compose, skaffold) decode unquoted
+# booleans (`on`/`off`/`yes`/`no`/`y`/`n`), ISO dates, and sexagesimals (`12:34`)
+# as non-strings unless emitted under YAML 1.1 rules.
+export def _to-yaml [data: any]: nothing -> string {
+	$data | to yaml --spec 1.1
+}
+
 
 export def custom-outputs [bundle: record]: nothing -> list<record> {
 	let reserved = ["bayt.json" "Taskfile.yml" "Taskfile.bayt.yml" "compose.yaml" "compose.bayt.yaml" "compose.bayt.ports.yaml" "process-compose.yaml" "bake.hcl" "init.gradle.kts" "depot.hcl"]
@@ -340,7 +406,7 @@ export def custom-outputs [bundle: record]: nothing -> list<record> {
 		}
 		let ext = $name | split row "." | last
 		let body = match $ext {
-			"yaml" | "yml" => { _hash-header ($entry.data | to yaml) }
+			"yaml" | "yml" => { _hash-header (_to-yaml $entry.data) }
 			"toml" => { _hash-header ($entry.data | to toml) }
 			"json" => {
 				let data = if ($entry.data | describe) =~ '^record' { _json-header $entry.data } else { $entry.data }
@@ -390,8 +456,8 @@ def write-bundle [bundle: record, base: string, --depot] {
 	}
 
 	# --- Taskfile (the project-root Taskfile.yml is user-authored)
-	atomic-write $"($prefix).bayt/Taskfile.yml" (_hash-header ($bundle.taskfile.root | to yaml))
-	atomic-write $"($prefix).bayt/Taskfile.bayt.yml" (_hash-header ($bundle.taskfile.bayt_root | to yaml))
+	atomic-write $"($prefix).bayt/Taskfile.yml" (_hash-header (_to-yaml $bundle.taskfile.root))
+	atomic-write $"($prefix).bayt/Taskfile.bayt.yml" (_hash-header (_to-yaml $bundle.taskfile.bayt_root))
 	# Migration guard: a pre-0.28 generated project root includes the
 	# aggregate at .bayt/Taskfile.yml — now the launch shim — silently
 	# chaining host addresses to bayt:bayt:<n>. Warn loudly; the root is
@@ -401,7 +467,7 @@ def write-bundle [bundle: record, base: string, --depot] {
 		print -e $"bayt: ($user_root) includes ./.bayt/Taskfile.yml \(the launch shim, not the task aggregate) — point its bayt: include at ./.bayt/Taskfile.bayt.yml"
 	}
 	for entry in ($bundle.taskfile.files | transpose name data) {
-		atomic-write $"($prefix).bayt/Taskfile.($entry.name).yaml" (_hash-header ($entry.data | to yaml))
+		atomic-write $"($prefix).bayt/Taskfile.($entry.name).yaml" (_hash-header (_to-yaml $entry.data))
 	}
 
 	# --- Dockerfile
@@ -410,18 +476,18 @@ def write-bundle [bundle: record, base: string, --depot] {
 	}
 
 	# --- compose
-	atomic-write $"($prefix).bayt/compose.yaml" (_hash-header (_inject-runtime $bundle.docker.compose.root $base | to yaml))
-	atomic-write $"($prefix).bayt/compose.bayt.yaml" (_hash-header (_inject-runtime $bundle.docker.compose.bayt_root $base | to yaml))
+	atomic-write $"($prefix).bayt/compose.yaml" (_hash-header (_to-yaml (_inject-runtime $bundle.docker.compose.root $base)))
+	atomic-write $"($prefix).bayt/compose.bayt.yaml" (_hash-header (_to-yaml (_inject-runtime $bundle.docker.compose.bayt_root $base)))
 	for entry in ($bundle.docker.compose.files | transpose name data) {
-		atomic-write $"($prefix).bayt/compose.($entry.name).yaml" (_hash-header (_inject-runtime $entry.data $base | to yaml))
+		atomic-write $"($prefix).bayt/compose.($entry.name).yaml" (_hash-header (_to-yaml (_inject-runtime $entry.data $base)))
 	}
 	if ($bundle.docker.compose.ports | is-not-empty) {
-		atomic-write $"($prefix).bayt/compose.bayt.ports.yaml" (_hash-header ($bundle.docker.compose.ports | to yaml))
+		atomic-write $"($prefix).bayt/compose.bayt.ports.yaml" (_hash-header (_to-yaml $bundle.docker.compose.ports))
 	}
 
 	# --- process-compose: one file per project, one process per host process.
 	if ($bundle.processCompose.file.processes | is-not-empty) {
-		atomic-write $"($prefix).bayt/process-compose.yaml" (_hash-header ($bundle.processCompose.file | to yaml))
+		atomic-write $"($prefix).bayt/process-compose.yaml" (_hash-header (_to-yaml $bundle.processCompose.file))
 	}
 
 	# --- skaffold
@@ -429,7 +495,7 @@ def write-bundle [bundle: record, base: string, --depot] {
 	# composition is user-owned: hand-write <project>/skaffold.yaml and
 	# `requires:` whichever .bayt/skaffold.<n>.yaml fragments matter.
 	for entry in ($bundle.skaffold.files | transpose name data) {
-		atomic-write $"($prefix).bayt/skaffold.($entry.name).yaml" (_hash-header ($entry.data | to yaml))
+		atomic-write $"($prefix).bayt/skaffold.($entry.name).yaml" (_hash-header (_to-yaml $entry.data))
 	}
 
 	# --- vscode tasks (per-target, build/test only)
@@ -496,7 +562,7 @@ def write-bundle [bundle: record, base: string, --depot] {
 # bayt_cue — path to bayt.cue (relative or absolute).
 export def pass1 [bayt_cue: string] {
 	let json_path = ($bayt_cue | path dirname | path join "bayt.json")
-	if ($json_path | path exists) { return (open $json_path | get targets) }
+	if ($json_path | path exists) { return (open --raw $json_path | from json | get targets) }
 	let r = (do { run-cue export $bayt_cue -e project.targets --out json } | complete)
 	if $r.exit_code != 0 {
 		print -e $"bayt: pass-1 failed for ($bayt_cue)"
@@ -530,7 +596,7 @@ def pass2 [bayt_cue: string, dep_manifests: record] {
 	let json_path = ($bayt_cue | path dirname | path join "bayt.json")
 	let base = {depManifestsIn: $dep_manifests, runtimeIn: ($env.BAYT_RUNTIME_DIR? | default ""), moduleIn: (workspace-module ($bayt_cue | path dirname))}
 	let r = if ($json_path | path exists) {
-		let inject = ($base | insert project (open $json_path) | to json --raw)
+		let inject = ($base | insert project (open --raw $json_path | from json) | to json --raw)
 		(do { $inject | run-cue export - $driver -e _render --out json } | complete)
 	} else {
 		let inject = ($base | to json --raw)
@@ -593,7 +659,7 @@ def load-dep-manifests [deps: list<string>, index: record, workspace_root: strin
 			if ($dep in $optional) { continue }
 			error make {msg: $"bayt: dep manifest not found: ($manifest_path)\n  run `bayt generate` for ($dep_dir_rel) first, or use --recursive"}
 		}
-		let full = (open $manifest_path)
+		let full = (open --raw $manifest_path | from json)
 		let value = if $view == null {
 			$full
 		} else {
@@ -618,17 +684,26 @@ def srcs-variants [deps: list<string>] {
 	$deps | where {|r| ($r | split row ":" | length) == 2 } | each {|r| $"($r):srcs" }
 }
 
+def resolve-workspace-and-here [from: string]: nothing -> record {
+	let raw_root = (find-workspace-root $from)
+	let root_exp = ($raw_root | path expand)
+	let rel = (_rel-under-ws $from $raw_root)
+	let here = if $rel == "." { $root_exp } else { $root_exp | path join $rel }
+	{workspace_root: $root_exp, here: $here}
+}
+
 # workspace-module is the CUE module path a project is published under, which
 # salts its default host ports (#project._portIdentity): the nearest mirror's
 # `.mirror/cue.mod/module.cue` (copybara makes it the mirror's root module),
 # else the workspace's. So a project generates the same ports in the monorepo
 # and in its mirror. The `@vN` suffix is dropped: a major bump is no new project.
 export def workspace-module [from: string] {
-	# Both sides expanded, or a relative or symlinked `from` never meets the
-	# root and the walk climbs past it into an enclosing checkout's mirror.
-	let from = ($from | path expand)
-	let root = (find-workspace-root $from | path expand)
-	mut dir = $from
+	# Resolve workspace from the caller's path before expanding symlinks so a
+	# lexical link inside workspace A is not redirected into workspace B, while
+	# keeping `dir` and `root` in the same expanded coordinate system.
+	let ctx = (resolve-workspace-and-here $from)
+	let root = $ctx.workspace_root
+	mut dir = $ctx.here
 	mut file = ($root | path join "cue.mod" "module.cue")
 	loop {
 		let mirror = ($dir | path join ".mirror" "cue.mod" "module.cue")
@@ -647,32 +722,47 @@ export def workspace-module [from: string] {
 
 # find-workspace-root walks up from `from` to the directory containing cue.mod/.
 export def find-workspace-root [from: string] {
-	mut dir = $from
-	loop {
-		if ($dir | path join "cue.mod" | path exists) {
-			return $dir
+	for start in [($from | path expand --no-symlink) ($from | path expand)] {
+		mut dir = $start
+		loop {
+			if ($dir | path join "cue.mod" | path exists) {
+				return $dir
+			}
+			let parent = ($dir | path dirname)
+			if $parent == $dir { break }
+			$dir = $parent
 		}
-		let parent = ($dir | path dirname)
-		if $parent == $dir {
-			error make {msg: "bayt: could not find workspace root (no cue.mod/ found)"}
-		}
-		$dir = $parent
 	}
+	error make {msg: "bayt: could not find workspace root (no cue.mod/ found)"}
+}
+
+def _norm-real [p: string]: nothing -> string {
+	if ($p | path exists) { scan-dir ($p | path expand) } else { scan-dir $p }
+}
+
+def _norm-in-ws [p: string, workspace_root: string]: nothing -> string {
+	if ($p | path exists) and ($workspace_root | path exists) {
+		let rel = (try { _rel-under-ws $p $workspace_root } catch { null })
+		if $rel != null {
+			return (if $rel == "." { "__ws__" } else { $"__ws__/($rel)" })
+		}
+	}
+	_norm-real $p
 }
 
 # root-for picks the root a run from `here` belongs to: the innermost project
 # rooted at itself (dir ".") that contains it, or else the cue.mod root, which
 # is itself rooted when a project at it declares dir ".", as a mirror's root.
 export def root-for [scanned: table, workspace_root: string, here: string]: nothing -> record {
-	let here_norm = (scan-dir $here)
+	let here_norm = (_norm-in-ws $here $workspace_root)
 	let containing = ($scanned
 		| where {|r| $r.rooted }
-		| each {|r| $r.path | str replace --all '\' '/' | path dirname }
+		| each {|r| if ($nu.os-info.name == "windows") or not ($r.path | path exists) { $r.path | str replace --all '\' '/' | path dirname } else { $r.path | path dirname } }
 		| where {|at|
-			let at_norm = (scan-dir $at)
+			let at_norm = (_norm-in-ws $at $workspace_root)
 			$here_norm == $at_norm or ($here_norm | str starts-with $"($at_norm)/")
 		}
-		| sort-by {|at| (scan-dir $at) | str length })
+		| sort-by {|at| (_norm-in-ws $at $workspace_root) | str length })
 	if ($containing | is-empty) {
 		{root: $workspace_root, rooted: false}
 	} else {
@@ -774,7 +864,7 @@ def regen-project [bayt_cue: string, dir_rel: string, index: record, workspace_r
 # consumer reads its deps' .bayt manifests — which write-bundle rm -rfs
 # transiently — so only projects with no dep path between them may run
 # concurrently.
-def run-schedule [schedule: record, scan: table, index: record, workspace_root: string, --depot] {
+export def run-schedule [schedule: record, scan: table, index: record, workspace_root: string, --depot] {
 	# [{dir, lvl}] — a table, not a record ("." is not a safe record key).
 	mut lvl_by_dir = []
 	for d in $schedule.order {
@@ -783,6 +873,7 @@ def run-schedule [schedule: record, scan: table, index: record, workspace_root: 
 		let lvl = ($deps | each { |x| ($seen | where dir == $x | first | get lvl) + 1 } | append 0 | math max)
 		$lvl_by_dir = ($lvl_by_dir | append {dir: $d, lvl: $lvl})
 	}
+	if ($lvl_by_dir | is-empty) { return }
 	for l in 0..($lvl_by_dir | get lvl | math max) {
 		let batch = ($lvl_by_dir | where lvl == $l | get dir)
 		let t = (date now)
@@ -816,12 +907,14 @@ def _main [--recursive (-r), --all, --depot] {
 	if not $all and not ("bayt.cue" | path exists) {
 		return
 	}
-	let workspace_root = (find-workspace-root (pwd))
+	let ctx = (resolve-workspace-and-here (pwd))
+	let workspace_root = $ctx.workspace_root
+	let here = $ctx.here
 	if not $all and not $recursive {
 		let t0 = (date now)
-		let anc = (scan-ancestors $workspace_root (pwd))
-		let found = (root-for $anc $workspace_root (pwd))
-		let project_rel = (scan-dir (((pwd) | path expand) | path relative-to ($found.root | path expand)))
+		let anc = (scan-ancestors $workspace_root $here)
+		let found = (root-for $anc $workspace_root $here)
+		let project_rel = (_rel-under-ws $here $found.root)
 		let bayt_cue = if $project_rel == "." { $found.root | path join "bayt.cue" } else { $found.root | path join $project_rel "bayt.cue" }
 		let raw_self = ($anc | where {|r| ($r.path | path expand) == ($bayt_cue | path expand) } | get --optional 0)
 		let self_row = if $raw_self == null { null } else if $raw_self.rooted {
@@ -839,15 +932,15 @@ def _main [--recursive (-r), --all, --depot] {
 			run-nu $cache_nu gc
 			return
 		}
-		generate-root $found.root null --rooted=$found.rooted --recursive=false --all=false --depot=$depot
+		generate-root $found.root null --here=$here --rooted=$found.rooted --recursive=false --all=false --depot=$depot
 		run-nu $cache_nu gc
 		return
 	}
 	let scanned = (scan-projects $workspace_root)
-	let found = (root-for $scanned $workspace_root (pwd))
+	let found = (root-for $scanned $workspace_root $here)
 	# The scan already covers the cue.mod root; a nested root scans its own.
-	let given = if $found.root == $workspace_root { $scanned } else { null }
-	generate-root $found.root $given --rooted=$found.rooted --recursive=$recursive --all=$all --depot=$depot
+	let given = if ($found.root | path expand) == ($workspace_root | path expand) { $scanned } else { null }
+	generate-root $found.root $given --here=$here --rooted=$found.rooted --recursive=$recursive --all=$all --depot=$depot
 
 	# Run cache GC at end of generation: regen happens after bayt.cue
 	# edits, exactly when projects most likely have accumulated cache
@@ -864,7 +957,8 @@ def _main [--recursive (-r), --all, --depot] {
 # --all regenerated in place.
 # A rooted root generates with no --runtime: its other checkouts have no
 # monorepo bayt tree to point at.
-def generate-root [workspace_root: string, scanned?: any, --rooted, --recursive (-r), --all, --depot] {
+def generate-root [workspace_root: string, scanned?: any, --here: string = "", --rooted, --recursive (-r), --all, --depot] {
+	let eff_here = if ($here | is-empty) { pwd } else { $here }
 	with-env {BAYT_RUNTIME_DIR: (if $rooted { "" } else { $env.BAYT_RUNTIME_DIR? | default "" })} {
 		let t0 = (date now)
 		let parts = (partition-scan (if $scanned == null { scan-projects $workspace_root } else { $scanned }))
@@ -878,14 +972,14 @@ def generate-root [workspace_root: string, scanned?: any, --rooted, --recursive 
 			# passes are independent roots.
 			$parts.nested | par-each {|w|
 				let root = ($workspace_root | path join $w.dir_rel)
-				do { cd $root; generate-root $root --rooted --all --depot=$depot }
+				do { cd $root; generate-root $root --here=$root --rooted --all --depot=$depot }
 			} | ignore
 			# Every project in the workspace; works from any cwd inside it.
 			cd $workspace_root
 			let schedule = (topo-schedule ($scan | get dir_rel | uniq) $scan $index)
 			run-schedule $schedule $scan $index $workspace_root --depot=$depot
 		} else if $recursive {
-			let project_rel = (scan-dir ((pwd) | path relative-to $workspace_root))
+			let project_rel = (_rel-under-ws $eff_here $workspace_root)
 
 			# Work from workspace root so write-bundle's relative paths are correct.
 			cd $workspace_root
@@ -896,7 +990,7 @@ def generate-root [workspace_root: string, scanned?: any, --rooted, --recursive 
 			# Single-project mode: cd to workspace_root so write-bundle's
 			# relative paths (used by --runtime injection) are computed
 			# against the right depth — same convention --recursive uses.
-			let project_rel = (scan-dir ((pwd) | path relative-to $workspace_root))
+			let project_rel = (_rel-under-ws $eff_here $workspace_root)
 			let bayt_cue = if $project_rel == "." { $workspace_root | path join "bayt.cue" } else { $workspace_root | path join $project_rel "bayt.cue" }
 			cd $workspace_root
 			# The row can be missing here (e.g. a gitignored dir escapes the

@@ -79,9 +79,18 @@ import (
 			{
 				command: "\(act)\([if _os == "windows" {"pwsh"}, "sh"][0])"
 				args: ["-c", strings.Join([for e in _effs {
+					let _quoted = (#shellQuote & {in: e.do}).out
+					let _dollars = strings.Replace(_quoted, "$", "\\$", -1)
+					let _literal = strings.Replace(_dollars, "`", "\\`", -1)
+					let _ps1 = strings.Replace(e.do, "'", "''", -1)
+					let _ps2 = strings.Replace(_ps1, "\u2018", "\u2018\u2018", -1)
+					let _ps3 = strings.Replace(_ps2, "\u2019", "\u2019\u2019", -1)
+					let _ps4 = strings.Replace(_ps3, "\u201a", "\u201a\u201a", -1)
+					let _psLiteral = strings.Replace(_ps4, "\u201b", "\u201b\u201b", -1)
 					[
 						if e.shell == "exec" {e.do},
-						"\(e.shell) -c \"\((#shellQuote & {in: e.do}).out)\"",
+						if _os == "windows" {"\(e.shell) -c '\(_psLiteral)'"},
+						"\(e.shell) -c \"\(_literal)\"",
 					][0]
 				}], " && ")]
 			},

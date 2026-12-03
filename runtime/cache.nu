@@ -30,7 +30,8 @@
 # The contract, and how this per-target cache composes with a tool's own
 # per-task cache: SPEC.md#the-cache.
 
-use ./fingerprint.nu [manifest-fingerprint, manifest-root, outs-present, resolve-manifest, write-stamp]
+use ./fingerprint.nu [manifest-fingerprint, manifest-root, outs-present, prep-wax, resolve-manifest, write-stamp]
+use ./ignore.nu [to-regex]
 use ./tools.nu [run-curl, run-oras]
 
 # ============================================================================
@@ -121,29 +122,113 @@ def debug-log [record: record] {
 # `--no-dir` filters real directories but NOT symlinks-to-directories;
 # Nuxt-style build trees can include those. The `path type == "file"`
 # filter catches both — a file or a symlink-to-file.
-# nu's glob parses `\` as an escape, so a native base path is not a usable
-# pattern prefix.
+# nu's glob parses `\` as an escape and `wax` treats `[*?\[\]{}()<>$]` as
+# metacharacters, so escape the base directory while leaving `pat` unescaped.
 def glob-pat [base: path, pat: string]: nothing -> string {
-	($base | path join $pat) | str replace -a '\' '/'
+	let b = ($base | str replace -a '\' '/' | str replace -a -r '([*?\[\]{}()<>$])' '\$1')
+	let p = ($pat | str replace -a '\' '/')
+	if ($b | str ends-with "/") { $"($b)($p)" } else { $"($b)/($p)" }
 }
 
-# Excludes are project-relative, but nu's `glob --exclude` matches relative to
-# the pattern's literal prefix (`build/` in `build/**/*`). Each is rebased onto
-# that prefix; one rooted elsewhere cannot match under it and is dropped, and a
-# wildcard-led one stands as written.
+def expand-braces [pat: string]: nothing -> list<string> {
+	let m = ($pat | parse --regex '^(?<pre>(?:\\.|[^{}\\])*)\{(?<body>(?:\\.|[^{}\\])*,(?:\\.|[^{}\\])*)\}(?<post>.*)$')
+	if ($m | is-empty) { return [$pat] }
+	let r = $m.0
+	$r.body | split row "," | each { |alt| expand-braces $"($r.pre)($alt)($r.post)" } | flatten
+}
+
+def normalize-dot-exclude [pat: string]: nothing -> string {
+	let s = if $nu.os-info.name == "windows" { $pat | str replace -a '\' '/' } else { $pat }
+	if ($s =~ '^(?:\./)+') {
+		"/" + ($s | str replace -r '^(?:\./)+' '')
+	} else {
+		$s
+	}
+}
+
+def wax-walk-prefix [pat: string]: nothing -> string {
+	(prep-wax ($pat | str replace -r '^(?:\./)+' ''))
+	| split row "/"
+	| take while { |s| not ($s =~ '(?:^|[^\\])[*?\[{]') }
+	| each { |s| ($s | str replace -a -r '\\(.)' '$1') + "/" }
+	| str join
+}
+
+# Excludes are project-relative, while nu's `glob --exclude` matches relative to
+# the pattern's literal prefix (`build/` in `build/**/*`). Rebase onto that
+# prefix for walk-time pruning; `expand-globs` also filters expanded paths
+# against the project-relative excludes directly so excludes with shallower
+# prefixes or non-globbed literal outs never leak into cache entries.
 def rebase-excludes [g: string, excludes: list<string>]: nothing -> list<string> {
-	let lit = ($g | split row "/" | take while { |s| not ($s =~ '[*?\[{]') })
-	let prefix = ($lit | each { |s| $s + "/" } | str join)
-	$excludes | each { |e|
-		if ($prefix | is-empty) or ($e =~ '^[*?\[{]') { $e } else if ($e | str starts-with $prefix) { $e | str substring ($prefix | str length).. } else { null }
-	} | compact
+	let prefix = (wax-walk-prefix $g)
+	$excludes | each { |raw|
+		let norm = (normalize-dot-exclude $raw)
+		let e = ($norm | str trim --left --char '/')
+		let anchored = ($norm | str starts-with "/") or ($e | str contains "/")
+		if not $anchored {
+			# Unanchored gitignore basename (`keep`) matches at any depth; `wax`
+			# anchors plain `keep` to the walk root, so emit `**/keep` too.
+			[$e $"**/($e)"]
+		} else if ($prefix | is-empty) or ($e =~ '^\*\*($|/)') {
+			[$e]
+		} else if ($e | str starts-with $prefix) {
+			[($e | str substring ($prefix | str length)..)]
+		} else {
+			let eprefix = (wax-walk-prefix $e)
+			let erest = ($e | str substring ($eprefix | str length)..)
+			if ($prefix | str starts-with $eprefix) and ($erest == "**" or ($erest | str starts-with "**/")) {
+				[$erest]
+			} else { [] }
+		}
+	}
+	| flatten
+	| where { |c| not ($c =~ '[\[\\]') }
+	| each { |c| prep-wax ($c | str replace -r '/\*\*$' '/**/*') }
+	| uniq
+	| where { |w| try { glob "__bayt_wax_probe__" --no-dir --exclude [$w] | ignore; true } catch { false } }
 }
 
-def expand-globs [globs: list<string>, excludes: list<string>]: nothing -> list<string> {
-	$globs
-	| each { |g| try { glob $g --no-dir --exclude (rebase-excludes $g $excludes) } catch { [] } }
-	| flatten
-	| where { |p| ($p | path type) == "file" }
+export def expand-globs [globs: list<string>, excludes: list<string>]: nothing -> list<string> {
+	let cwd = (pwd)
+	let norm_sep = { |s: string| if $nu.os-info.name == "windows" { $s | str replace -a '\' '/' } else { $s } }
+	let ex_rules = if ($excludes | is-empty) { [] } else {
+		$excludes
+		| each { |e| expand-braces (normalize-dot-exclude $e) }
+		| flatten
+		| each { |e|
+			let dir_only = ($e | str ends-with "/")
+			let trimmed = ($e | str trim --right --char '/')
+			if ($trimmed | is-empty) { null } else { {dir_only: $dir_only, re: (to-regex $trimmed)} }
+		}
+		| compact
+	}
+	let found = ($globs | each { |g|
+		let norm = (do $norm_sep $g)
+		let full = (($cwd | path join $g) | path expand --no-symlink)
+		let lit = if (not ($norm =~ '[*?]')) and (($full | path type) == "file") { [$full] } else { [] }
+		let glb = if ($norm =~ '[*?]') or ($norm =~ '\{[^{}]*,[^{}]*\}') {
+			glob (prep-wax $norm) --no-dir --exclude (rebase-excludes $norm $excludes)
+		} else if ($norm | str contains "[") or (($lit | is-empty) and ($nu.os-info.name != "windows") and ($norm | str contains '\')) {
+			try { glob (prep-wax $norm) --no-dir --exclude (rebase-excludes $norm $excludes) } catch { [] }
+		} else { [] }
+		[...$lit ...$glb]
+	} | flatten | uniq | where { |p| (($p | path expand --no-symlink | path type) == "file") })
+	if ($ex_rules | is-empty) {
+		$found
+	} else {
+		let any_re = ($ex_rules | where { |r| not $r.dir_only } | get re | str join "|")
+		let dir_re = ($ex_rules | get re | str join "|")
+		$found | where { |p|
+			let rel = (do $norm_sep ($p | path relative-to $cwd))
+			let segs = ($rel | split row "/")
+			let n = ($segs | length)
+			let anc_hit = if $n > 1 {
+				1..($n - 1) | each { $in } | any { |k| (($segs | first $k | str join "/") =~ $dir_re) }
+			} else { false }
+			let file_hit = if ($any_re | is-empty) { false } else { $rel =~ $any_re }
+			not ($anc_hit or $file_hit)
+		}
+	}
 }
 
 # ============================================================================
@@ -183,6 +268,39 @@ def manifest-key [rel: string]: nothing -> string {
 	$rel | str replace -a '\' '/'
 }
 
+def dst-inside-workspace? [cwd_exp: string, rel: string, --allow-dst-dir]: nothing -> bool {
+	let cwd_segs = ($cwd_exp | path split)
+	let dst = ($cwd_exp | path join $rel)
+	let dst_ltype: any = ($dst | path expand --no-symlink | path type)
+	if $dst_ltype == "dir" and (not $allow_dst_dir) {
+		return false
+	}
+	if $dst_ltype == "symlink" {
+		if not (($dst | path exists) and (($dst | path expand | path type) == "file")) {
+			return false
+		}
+		let dst_segs = ($dst | path expand | path split)
+		if not ((($dst_segs | length) >= ($cwd_segs | length)) and (($dst_segs | first ($cwd_segs | length)) == $cwd_segs)) {
+			return false
+		}
+	}
+	mut anc = ($dst | path dirname)
+	while $anc != $cwd_exp and ($anc | str length) > ($cwd_exp | str length) {
+		let ltype: any = ($anc | path expand --no-symlink | path type)
+		if $ltype != null {
+			if not (($anc | path exists) and (($anc | path expand | path type) == "dir")) {
+				return false
+			}
+			let exp_segs = ($anc | path expand | path split)
+			if not ((($exp_segs | length) >= ($cwd_segs | length)) and (($exp_segs | first ($cwd_segs | length)) == $cwd_segs)) {
+				return false
+			}
+		}
+		$anc = ($anc | path dirname)
+	}
+	true
+}
+
 # Copy every file under <outs_dir>/** into the corresponding cwd path,
 # creating parent dirs as needed. Missing <outs_dir> is a valid hit —
 # that is what an empty outs list stores. Used by the local-FS restore
@@ -190,25 +308,39 @@ def manifest-key [rel: string]: nothing -> string {
 # partial restore in it; the caller treats that as a miss.
 def restore-outs-from [outs_dir: path]: nothing -> bool {
 	if not ($outs_dir | path exists) { return true }
-	let cwd = (pwd)
+	let cwd = (pwd | path expand)
 	# Canonicalize so symlink-resolved glob results stay relative to base.
 	let base = ($outs_dir | path expand)
-	# Same `path type == "file"` filter as expand-globs — `--no-dir`
-	# alone misses symlinks-to-directories.
-	let srcs = (glob (glob-pat $base "**/*") --no-dir | where { |p| ($p | path type) == "file" })
-	try {
-		for src in $srcs {
-			let dst = ($cwd | path join ($src | path relative-to $base))
-			mkdir ($dst | path dirname)
-			cp $src $dst
+	let srcs = (glob (glob-pat $base "**/*") --no-dir | where { |p| (($p | path expand --no-symlink | path type) == "file") })
+	# Preflight type and symlink-escape conflicts before mutating the workspace.
+	for src in $srcs {
+		let rel = ($src | path relative-to $base)
+		if not (dst-inside-workspace? $cwd $rel) {
+			return false
 		}
-		true
-	} catch { |e|
-		# Same recovery as bazel-get's publish loop, for the same reason.
-		for src in $srcs { rm -rf ($cwd | path join ($src | path relative-to $base)) }
-		print -e $"BAYT_CACHE warn: restore aborted mid-copy, outs cleared: ($e.msg)"
-		false
 	}
+	mut i = 0
+	for src in $srcs {
+		let dst = ($cwd | path join ($src | path relative-to $base))
+		let mkdir_err = (try { mkdir ($dst | path dirname); null } catch { |e| $e.msg })
+		if $mkdir_err != null {
+			for prev in ($srcs | first $i) { rm -f ($cwd | path join ($prev | path relative-to $base)) }
+			print -e $"BAYT_CACHE warn: restore aborted mid-copy, outs cleared: ($mkdir_err)"
+			return false
+		}
+		let copy_err = (try {
+			if (($dst | path expand --no-symlink | path type) != null) { rm -f $dst }
+			cp -f $src $dst
+			null
+		} catch { |e| $e.msg })
+		if $copy_err != null {
+			for prev in ($srcs | first ($i + 1)) { rm -f ($cwd | path join ($prev | path relative-to $base)) }
+			print -e $"BAYT_CACHE warn: restore aborted mid-copy, outs cleared: ($copy_err)"
+			return false
+		}
+		$i = $i + 1
+	}
+	true
 }
 
 # Verify an entry against its outs.manifest.json: every recorded file
@@ -222,7 +354,7 @@ def local-verify [entry: path]: nothing -> bool {
 	if not (($entry | path join "srcs.manifest.json") | path exists) { return false }
 	let base = ($entry | path join "outs")
 	let full = (($env.BAYT_CACHE_VERIFY? | default "") == "full")
-	for r in (open $mpath) {
+	for r in (open --raw $mpath | from json) {
 		let f = ($base | path join $r.path)
 		if ($f | path type) != "file" { return false }
 		if ((ls $f | first | get size | into int) != $r.size) { return false }
@@ -313,7 +445,7 @@ def local-similar [current: record]: nothing -> any {
 		| each { |entry|
 			let meta_path = ($entry | path join "metadata.json")
 			if not ($meta_path | path exists) { return null }
-			let meta = (try { open $meta_path } catch { return null })
+			let meta = (try { open --raw $meta_path | from json } catch { return null })
 			# Different (project, target) entries share storage but
 			# never share inputs in any meaningful way.
 			if ($meta.project? | default "") != $current.project { return null }
@@ -321,7 +453,7 @@ def local-similar [current: record]: nothing -> any {
 			let srcs_path = ($entry | path join "srcs.manifest.json")
 			if not ($srcs_path | path exists) { return null }
 			let entry_inputs = (try {
-				open $srcs_path | each { |r| {$r.path: $r.hash} } | into record
+				open --raw $srcs_path | from json | each { |r| {$r.path: $r.hash} } | into record
 			} catch { return null })
 			{ entry: $entry, meta: $meta, score: (similarity-score $current $meta $entry_inputs) }
 		}
@@ -445,6 +577,17 @@ def bazel-upload [cwd: string, rows: list<record>]: nothing -> nothing {
 	if $put.exit_code != 0 { error make { msg: $"cas upload: ($put.stderr | str trim)" } }
 }
 
+export def unsafe-rel-path? [p: any]: nothing -> bool {
+	if ($p | describe) != "string" or ($p | is-empty) { return true }
+	let norm = ($p | str replace -a '\' '/')
+	if ($norm | str starts-with "/") or ($norm =~ '^[A-Za-z]:') { return true }
+	if ($norm | split row "/" | any { |seg| ($seg | is-empty) or ($seg =~ '^\.+$') }) { return true }
+	let anchor = ((pwd) | path expand --no-symlink)
+	let a_segs = ($anchor | path split)
+	let p_segs = ($anchor | path join $p | path expand --no-symlink | path split)
+	not ((($p_segs | length) > ($a_segs | length)) and (($p_segs | first ($a_segs | length)) == $a_segs))
+}
+
 def bazel-get [key: string]: nothing -> bool {
 	let body = try { http get --headers (bazel-headers) --raw $"(bazel-url)/ac/(bazel-ac-key $key)" } catch { return false }
 	if ($body | is-empty) { return false }
@@ -457,17 +600,20 @@ def bazel-get [key: string]: nothing -> bool {
 	if not (($shape | str starts-with "table") or ($shape | str starts-with "list")) { return false }
 	# Paths come off the wire and are joined onto cwd, so one escaping the
 	# workspace would write outside it.
-	if ($rows | any { |r| ($r.path? | default "" | is-empty) or ($r.path | str starts-with "/") or ($r.path | str contains "..") }) {
+	if ($rows | any { |r| unsafe-rel-path? ($r | get -o path) }) {
 		return false
 	}
 
-	let cwd = (pwd)
+	let cwd = (pwd | path expand)
+	if ($rows | any { |r| not (dst-inside-workspace? $cwd $r.path --allow-dst-dir) }) {
+		return false
+	}
 	# Fetch only what the workspace lacks. A warm worktree after an
 	# unrelated edit differs in a handful of outs, so this is the
 	# difference between refetching a payload and refetching nothing.
 	let missing = ($rows | where { |r|
 		let dst = ($cwd | path join $r.path)
-		if ($dst | path type) != "file" { true } else { (open --raw $dst | hash sha256) != $r.sha256 }
+		if (($dst | path expand --no-symlink | path type) != "file") { true } else { (open --raw $dst | hash sha256) != $r.sha256 }
 	})
 
 	# Stage, then publish: nothing enters the workspace until every blob has
@@ -505,7 +651,8 @@ def bazel-get [key: string]: nothing -> bool {
 			mkdir ($dst | path dirname)
 			# POSIX `mv file dir` lands the file inside the directory and
 			# raises nothing.
-			if ($dst | path exists) and (($dst | path type) != "file") { rm -rf $dst }
+			let dst_ltype: any = ($dst | path expand --no-symlink | path type)
+			if $dst_ltype == "dir" { rm -rf $dst } else if $dst_ltype != null { rm -f $dst }
 			mv --force ($stage | path join $r.path) $dst
 		}
 		true
@@ -635,7 +782,7 @@ def backend-similar [current: record]: nothing -> any {
 
 # Restore an entry's outs into the workspace from a backend-specific
 # handle (a path for local-FS, a key for bazel/oras).
-def backend-restore-from [handle: any] {
+def backend-restore-from [handle: any]: nothing -> bool {
 	match (backend) {
 		"local" => {
 			if (local-verify $handle) {
@@ -643,9 +790,10 @@ def backend-restore-from [handle: any] {
 			} else {
 				print -e $"BAYT_CACHE warn: corrupt entry quarantined: ($handle | path basename)"
 				rm -rf $handle
+				false
 			}
 		}
-		_ => { }   # phase 2/3
+		_ => false   # phase 2/3
 	}
 }
 
@@ -694,7 +842,7 @@ def assert-cross-deps-built [manifest: string]: nothing -> nothing {
 	# An unreadable manifest is the bypass path's to report, not this check's.
 	# Nothing else is read: the case this exists for is a dep whose .bayt, and
 	# so whose manifest, is missing.
-	let m = try { open $manifest } catch { return }
+	let m = try { open --raw $manifest | from json } catch { return }
 	let root = (manifest-root $manifest $m.dir)
 	let missing = ($m.chainedDeps? | default []
 		| where { |d| $d.dir != $m.dir and not ($d.name =~ "_(srcs|bayt)$") }
@@ -745,7 +893,7 @@ export def --wrapped "main run" [
 	# (host invocation with missing dep stamps, malformed manifest, …).
 	let m_or_err = try {
 		let resolved = (resolve-manifest $manifest $cmd)
-		let m = (open $manifest)
+		let m = (open --raw $manifest | from json)
 		let fp = (manifest-fingerprint $resolved)
 		{
 			ok: true,
@@ -800,7 +948,7 @@ export def --wrapped "main run" [
 	# try: a broken warm entry degrades to a cold miss, same contract
 	# as the exact-hit path.
 	let warm_hit = if $warm_result != null {
-		try { backend-restore-from $warm_result.entry; true } catch { false }
+		try { backend-restore-from $warm_result.entry } catch { false }
 	} else { false }
 
 	let base_mode = if $full { "full" } else { "run" }
@@ -891,12 +1039,12 @@ export def "main check" [
 	# resolve-manifest's outs carry state too; a restore brings back outs
 	# only, so a target whose state is missing has to run to rebuild it.
 	let present = { outs-present $resolved.outs }
-	if ($stamp_file | path exists) and ((open $stamp_file | str trim) == $key) and (do $present) {
+	if ($stamp_file | path exists) and ((open --raw $stamp_file | str trim) == $key) and (do $present) {
 		exit $satisfied
 	}
 	if not (cache-enabled) { exit 0 }
 
-	let m = (open $manifest)
+	let m = (open --raw $manifest | from json)
 	let hit = try {
 		backend-get $m.project $m.name $key
 	} catch { |e|
@@ -931,7 +1079,7 @@ def dep-runs [dep: string, base: string, name: string, dm: record]: nothing -> b
 			let r = (resolve-manifest $dep $g.cmd)
 			not (($stamp | path exists)
 				and (outs-present $r.outs)
-				and ((open $stamp | str trim) == (manifest-fingerprint $r false false false).hash))
+				and ((open --raw $stamp | str trim) == (manifest-fingerprint $r false false false).hash))
 		}
 	}
 }
@@ -944,7 +1092,7 @@ def dep-runs [dep: string, base: string, name: string, dm: record]: nothing -> b
 # views with no runnable task behind them, so they are not followed; `_outs`
 # is, since its go-task edge runs the producer.
 def prepare-deps [manifest: string]: nothing -> bool {
-	let root = (manifest-root $manifest (open $manifest).dir)
+	let root = (manifest-root $manifest (open --raw $manifest | from json).dir)
 	mut queue = [($manifest | path expand)]
 	mut seen = []
 	mut runs = false
@@ -953,9 +1101,9 @@ def prepare-deps [manifest: string]: nothing -> bool {
 		$queue = ($queue | skip 1)
 		if ($current in $seen) or (not ($current | path exists)) { continue }
 		$seen = ($seen | append $current)
-		let m = (open $current)
+		let m = (open --raw $current | from json)
 		for d in ($m.chainedDeps? | default [] | where { |d| not ($d.name =~ '_(srcs|bayt)$') }) {
-			let base = (if ($d.dir | is-empty) { $root } else { $root | path join $d.dir })
+			let base = (if ($d.dir | is-empty) or $d.dir == "." { $root } else { $root | path join $d.dir })
 			let name = ($d.name | str replace -r '_outs$' '')
 			let dep = ($base | path join ".bayt" $"bayt.($name).json")
 			if not ($dep | path exists) { continue }
@@ -963,7 +1111,7 @@ def prepare-deps [manifest: string]: nothing -> bool {
 			# the whole subtree when the dep's project has no Taskfile.yml (a
 			# docker stage carries its .bayt but not that file).
 			if ($d.dir != ($m.dir? | default "")) and (not ($base | path join "Taskfile.yml" | path exists)) { continue }
-			let dm = (open $dep)
+			let dm = (open --raw $dep | from json)
 			# outs-present is the stamp check's own presence rule (files only
 			# for a wildcard, an optional bracket pattern always present). It
 			# probes from the dep's dir, as the stamp check does: a rooted
@@ -1006,11 +1154,14 @@ export def "main gc" [
 	let entries = (
 		glob (glob-pat $root "*/*") --no-symlink --no-file
 		| where { |p| ($p | path basename) != "_tmp" }
-		| each { |p| {
-			path: $p,
-			size: (du $p | get apparent | math sum | into int),
-			mtime: (ls -D $p | get 0.modified)
-		} }
+		| each { |p|
+			let rows = (du $p)
+			{
+				path: $p,
+				size: (if ($rows | is-empty) { 0 } else { $rows | get apparent | math sum | into int }),
+				mtime: (ls -D $p | get 0.modified)
+			}
+		}
 	)
 	let total = if ($entries | is-empty) { 0 } else { $entries | get size | math sum }
 	if $total <= $budget { return }
@@ -1038,7 +1189,9 @@ export def "main status" [] {
 		return
 	}
 	let entries = (glob (glob-pat $root "*/*") --no-symlink --no-file | where { |p| ($p | path basename) != "_tmp" })
-	let total = ($entries | each { |d| (du $d | get apparent | math sum) } | math sum | default 0)
+	let total = if ($entries | is-empty) { 0 } else {
+		$entries | each { |d| let rows = (du $d); if ($rows | is-empty) { 0 } else { $rows | get apparent | math sum | into int } } | math sum
+	}
 	print { root: $root, entries: ($entries | length), size: ($total | into filesize) }
 }
 

@@ -5,7 +5,8 @@
 
 use std/assert
 use ./depot.nu [repo-of]
-use ./generate.nu [scan-dir, _inject-runtime, scan-projects, scan-ancestors, clear-bayt-dir, find-workspace-root, workspace-module, root-for, partition-scan, topo-schedule, check-dirs, custom-outputs, pass1]
+use ./generate.nu [scan-dir, _inject-runtime, _to-yaml, scan-projects, scan-ancestors, clear-bayt-dir, find-workspace-root, workspace-module, root-for, partition-scan, topo-schedule, run-schedule, check-dirs, custom-outputs, pass1]
+use ../runtime/tools.nu [run-cue]
 
 def main [] {
 	print "Running generate.nu tests...\n"
@@ -47,6 +48,13 @@ def main [] {
 	test_scan_ancestors_skips_siblings_and_stops_at_rooted
 	test_scan_projects_fails_when_pronto_bayt_json_missing
 	test_scan_skips_nested_cue_module
+	test_repo_of_slices_non_ascii_chars
+	test_to_yaml_quotes_yaml11_booleans_and_dates_outside_block_scalars
+	test_run_schedule_empty_is_noop
+	test_scan_projects_handles_non_ascii_paths_in_git_repo
+	if $nu.os-info.name != "windows" {
+		test_symlinked_cwd_resolves_workspace_and_rooted_project
+	}
 
 	print "\nAll generate.nu tests passed!"
 }
@@ -500,4 +508,173 @@ def test_scan_skips_nested_cue_module [] {
 	let rows = (try { scan-projects $dir } catch {|e| rm -rf $dir; error make {msg: $e.msg} })
 	rm -rf $dir
 	assert equal ($rows | get name) ["apps_a"]
+}
+
+# `split chars` yields a char index while `str substring` indexes UTF-8 bytes;
+# multi-byte characters before `:` cut mid-codepoint or too early under byte slicing.
+def test_repo_of_slices_non_ascii_chars [] {
+	check "non-ascii template" "${ORG:-café}/img:${T:-latest}" "${ORG:-café}/img"
+	check "non-ascii repo" "régistry:5000/café/app:1.0" "régistry:5000/café/app"
+}
+
+# Nushell's YAML 1.2 emitter leaves YAML 1.1 booleans and ISO-8601 dates
+# unquoted, which yaml.v3 / YAML 1.1 consumers (go-task, compose, skaffold)
+# decode as bool or time.Time. Block scalars must stay untouched.
+def test_to_yaml_quotes_yaml11_booleans_and_dates_outside_block_scalars [] {
+	print "test _to-yaml quotes YAML 1.1 booleans and ISO-8601 dates outside block scalars..."
+	let doc = {
+		on: "yes"
+		off: "NO"
+		y: "n"
+		date: "2026-12-02"
+		ts: "2026-12-02T12:26:17Z"
+		ts_off: "2026-12-02 12:26:17.25+02:00"
+		sexagesimal: "12:34"
+		seq: ["On" "Off" "2026-12-02" "12:34" "http://127.0.0.1:8080" "plain"]
+		indented_block: "  something\non: yes\n"
+		items: [
+			{cmd: "if yes\n  on\n  2026-12-02\nfi\n", on: "yes"}
+			"line1\n\nyes\n2026-12-02\n"
+			"  seq_indented\non: yes\n"
+		]
+		real_bool: true
+	}
+	let y = (_to-yaml $doc)
+	assert ($y | str contains '"on": "yes"') $y
+	assert ($y | str contains '"off": "NO"') $y
+	assert ($y | str contains '"y": "n"') $y
+	assert ($y | str contains 'date: "2026-12-02"') $y
+	assert ($y | str contains 'ts: "2026-12-02T12:26:17Z"') $y
+	assert ($y | str contains 'ts_off: "2026-12-02 12:26:17.25+02:00"') $y
+	assert ($y | str contains '- "On"') $y
+	assert ($y | str contains '- "2026-12-02"') $y
+	assert ($y | str contains '- http://127.0.0.1:8080') $y
+	assert ($y | str contains '- plain') $y
+	assert ($y | str contains "      on\n      2026-12-02\n") $"block scalar body must not be rewritten:\n($y)"
+	assert ($y | str contains "  yes\n  2026-12-02\n") $"sequence block scalar body must not be rewritten:\n($y)"
+	assert ($y | str contains "    something\n  on: yes\n") $"|2 block scalar body must not be rewritten:\n($y)"
+	assert ($y | str contains "  \"on\": \"yes\"") $"sibling key after compact list block scalar must be quoted:\n($y)"
+	assert ($y | str contains "real_bool: true") $y
+	let parsed = ($y | from yaml)
+	assert equal $parsed $doc
+	assert equal ($y | from yaml --spec 1.1) $doc
+	assert equal $parsed.indented_block "  something\non: yes\n"
+	assert equal $parsed.items.2 "  seq_indented\non: yes\n"
+	assert equal ((_to-yaml "  something\non: yes\n") | from yaml) "  something\non: yes\n"
+
+	let plain = {version: "3", tasks: {build: {cmds: ["echo ok"], silent: true}}}
+	assert equal (_to-yaml $plain) ($plain | to yaml)
+}
+
+def test_run_schedule_empty_is_noop [] {
+	print "test run-schedule handles an empty schedule..."
+	run-schedule {order: [], edges: []} [] {} /w
+}
+
+def test_scan_projects_handles_non_ascii_paths_in_git_repo [] {
+	print "test scan-projects reads non-ascii project dirs in git work trees..."
+	let dir = (mktemp -d)
+	^git -C $dir init -q
+	let empty_blob = ("" | ^git -C $dir hash-object -w --stdin | str trim)
+	([($"100644 ($empty_blob) 0\t" | into binary) 0x[ff fe 0a]] | bytes collect) | ^git -C $dir update-index --index-info
+	if $nu.os-info.name != "windows" {
+		"not a manifest\n" | save ($dir | path join 'notes\bayt.cue')
+	}
+	mkdir ($dir | path join "apps/café") ($dir | path join "\u{feff}bom")
+	_project $dir "apps/café"
+	_project $dir "\u{feff}bom"
+	let got = (_scanned $dir)
+	if ($dir | path exists) { rm -rf $dir }
+	assert equal ($got | sort) ["apps_café" "\u{feff}bom"]
+
+	let dir2 = (mktemp -d)
+	^git -C $dir2 init -q
+	let empty_blob2 = ("" | ^git -C $dir2 hash-object -w --stdin | str trim)
+	# A non-UTF-8 manifest path must fail loudly instead of silently dropping a project.
+	([($"100644 ($empty_blob2) 0\t" | into binary) 0x[ff fe] ("/bayt.cue\n" | into binary)] | bytes collect) | ^git -C $dir2 update-index --index-info
+	let bad = (try { _scanned $dir2; "passed" } catch { |e| $e.rendered | ansi strip })
+	rm -rf $dir2
+	assert str contains $bad "not valid UTF-8"
+
+	# Verify rendered VS Code multi-cmd joiners deliver literal scripts to child shells.
+	const core_dir = (path self | path dirname)
+	let v3_task = (run-cue export $core_dir -e '_v3_vs.files.build.tasks[0]' | from json)
+	let shim_dir = (mktemp -d)
+	let rec_script = ($shim_dir | path join "rec.nu")
+	'def --wrapped main [...xs] { (($xs | to json -r) + (char nl)) | save --append $env.V3_SHIM_LOG }' | save $rec_script
+	if $nu.os-info.name != "windows" {
+		let log_file = ($shim_dir | path join "calls.log")
+		$"#!/bin/sh\nexec '($nu.current-exe)' --no-config-file '($rec_script)' nu \"$@\"\n" | save ($shim_dir | path join "nu")
+		^chmod +x ($shim_dir | path join "nu")
+		let posix_r = (with-env {PATH: ([$shim_dir] ++ $env.PATH), V3_SHIM_LOG: $log_file} { ^sh ...$v3_task.args | complete })
+		assert equal $posix_r.exit_code 0 $posix_r.stderr
+		assert equal (open --raw $log_file | str trim | from json) ["nu" "-c" "print $env.FOO"]
+		assert equal ($posix_r.stdout | str trim) $"don’t ‛x (^uname | str trim)"
+	}
+	if (which pwsh | is-not-empty) {
+		let ps_log = ($shim_dir | path join "ps_calls.log")
+		let pwsh_r = if $nu.os-info.name == "windows" {
+			$"@\"($nu.current-exe)\" --no-config-file \"($rec_script)\" nu %*\r\n" | save -f ($shim_dir | path join "nu.cmd")
+			$"@\"($nu.current-exe)\" --no-config-file \"($rec_script)\" sh %*\r\n" | save -f ($shim_dir | path join "sh.cmd")
+			let cur_p = if (($env.Path | describe) == "string") { $env.Path | split row (char esep) } else { $env.Path }
+			with-env {Path: ([$shim_dir ...$cur_p] | str join (char esep)), V3_SHIM_LOG: $ps_log} { ^pwsh -NoProfile ...$v3_task.windows.args | complete }
+		} else {
+			$"#!/bin/sh\nexec '($nu.current-exe)' --no-config-file '($rec_script)' nu \"$@\"\n" | save -f ($shim_dir | path join "nu")
+			$"#!/bin/sh\nexec '($nu.current-exe)' --no-config-file '($rec_script)' sh \"$@\"\n" | save -f ($shim_dir | path join "sh")
+			^chmod +x ($shim_dir | path join "nu") ($shim_dir | path join "sh")
+			with-env {PATH: ([$shim_dir] ++ $env.PATH), V3_SHIM_LOG: $ps_log} { ^pwsh -NoProfile ...$v3_task.windows.args | complete }
+		}
+		assert equal $pwsh_r.exit_code 0 $pwsh_r.stderr
+		assert equal (open --raw $ps_log | lines | each { from json }) [["nu" "-c" "print $env.FOO"] ["sh" "-c" "echo don’t ‛x `uname`"]]
+	}
+	rm -rf $shim_dir
+}
+
+def test_symlinked_cwd_resolves_workspace_and_rooted_project [] {
+	print "test symlinked working directories resolve workspace and rooted roots..."
+	let outer = (mktemp -d)
+	let real_ws = ($outer | path join "real_ws")
+	mkdir ($real_ws | path join "cue.mod") ($real_ws | path join "apps/ws/sub")
+	_rooted $real_ws "apps/ws"
+	let link_sub = ($outer | path join "link_sub")
+	^ln -s ($real_ws | path join "apps/ws/sub") $link_sub
+	let real_ws_exp = ($real_ws | path expand)
+	let expected_root = ($real_ws | path join "apps/ws" | path expand)
+	let ws = (find-workspace-root $link_sub)
+	let scanned = (scan-projects $real_ws_exp)
+	let found = (root-for $scanned $real_ws_exp $link_sub)
+	let ws_exp = ($ws | path expand)
+	let found_exp = ($found.root | path expand)
+
+	# A symlink inside workspace A pointing into workspace B must resolve workspace A
+	# and validate both rooted and non-rooted linked projects without path-parent errors,
+	# while an in-workspace alias resolves to the target project's real output depth.
+	let ws_a = ($outer | path join "ws_a")
+	let ws_b = ($outer | path join "ws_b")
+	mkdir ($ws_a | path join "cue.mod") ($ws_a | path join "apps/team/service") ($ws_b | path join "cue.mod") ($ws_b | path join "sub")
+	'module: "example.org/a"\n' | save ($ws_a | path join "cue.mod/module.cue")
+	'module: "example.org/b"\n' | save ($ws_b | path join "cue.mod/module.cue")
+	_rooted $ws_b "sub"
+	_project $ws_a "apps/team/service"
+	^ln -s ($ws_b | path join "sub") ($ws_a | path join "link")
+	^ln -s ($ws_a | path join "apps/team/service") ($ws_a | path join "shortcut")
+	let mod_from_link = (do { cd ($ws_a | path join "link"); workspace-module (pwd) })
+	let anc_link = (scan-ancestors $ws_a ($ws_a | path join "link"))
+	check-dirs $anc_link $ws_a
+	let root_link = (root-for $anc_link $ws_a ($ws_a | path join "link"))
+	let anc_alias = (scan-ancestors $ws_a ($ws_a | path join "shortcut"))
+	check-dirs $anc_alias $ws_a
+	let bs_mirror_dir = ($ws_a | path join 'nested\app')
+	mkdir ($bs_mirror_dir | path join ".mirror/cue.mod")
+	'module: "example.org/bs-mirror"\n' | save ($bs_mirror_dir | path join ".mirror/cue.mod/module.cue")
+	let mod_from_bs = (workspace-module $bs_mirror_dir)
+	rm -rf $outer
+	assert equal $ws_exp $real_ws_exp
+	assert $found.rooted
+	assert equal $found_exp $expected_root
+	assert equal $mod_from_link "example.org/a"
+	assert equal ($anc_link | first | get dir_rel) "link"
+	assert $root_link.rooted
+	assert equal ($anc_alias | first | get dir_rel) "apps/team/service"
+	assert equal $mod_from_bs "example.org/bs-mirror"
 }

@@ -61,6 +61,26 @@ export def --wrapped run-oras [...args] {
 	$input | run-stub "oras" ...$args
 }
 
+export def parse-httpcheck-args [args: list<any>]: nothing -> record {
+	mut hdrs = []
+	mut i = 0
+	while $i < ($args | length) {
+		let a = ($args | get $i | into string)
+		if $a == "-H" and ($i + 1) < ($args | length) {
+			let kv = ($args | get ($i + 1) | into string | split row -n 2 ":")
+			if ($kv | length) == 2 { $hdrs = ($hdrs | append [$kv.0 ($kv.1 | str trim)]) }
+			$i += 2
+		} else {
+			$i += 1
+		}
+	}
+	{headers: $hdrs, url: ($args | last | into string)}
+}
+
+export def parse-portcheck-port [args: list<any>]: nothing -> string {
+	$args | last | into string | str replace -r '^--port=' ''
+}
+
 # The checkers the healthcheck templates copy into images, for host probes.
 # Short micro-retries absorb process-compose firing the first probe while a
 # service is binding its listen socket.
@@ -69,19 +89,9 @@ export def --wrapped run-microcheck [checker: string, ...args] {
 	if $nu.os-info.name == "windows" {
 		if ("--help" in $args) or ("-h" in $args) { return }
 		if $checker == "httpcheck" {
-			mut hdrs = []
-			mut i = 0
-			while $i < ($args | length) {
-				let a = ($args | get $i)
-				if $a == "-H" and ($i + 1) < ($args | length) {
-					let kv = ($args | get ($i + 1) | split row -n 2 ": ")
-					if ($kv | length) == 2 { $hdrs = ($hdrs | append [$kv.0 $kv.1]) }
-					$i += 2
-				} else {
-					$i += 1
-				}
-			}
-			let url = ($args | last)
+			let parsed = (parse-httpcheck-args $args)
+			let hdrs = $parsed.headers
+			let url = $parsed.url
 			mut last_err = ""
 			for _ in 1..10 {
 				let err = (try { http get --max-time 2sec --headers $hdrs $url | ignore; null } catch {|e| $e.msg? | default ($e | to text) })
@@ -92,7 +102,7 @@ export def --wrapped run-microcheck [checker: string, ...args] {
 			print -e $"httpcheck ($url) failed: ($last_err)"
 			exit 1
 		}
-		let port = ($args | last | into string)
+		let port = (parse-portcheck-port $args)
 		let ps = (if (which pwsh | is-not-empty) { "pwsh" } else { "powershell" })
 		let res = (do { ^$ps -NoLogo -NoProfile -NonInteractive -Command $"for \($i = 0; $i -lt 10; $i++\) { $c = [System.Net.Sockets.TcpClient]::new\(\); try { $t = $c.ConnectAsync\('127.0.0.1', ($port)\); if \($t.Wait\(1000\) -and $c.Connected\) { $c.Close\(\); exit 0 } } catch {} finally { $c.Dispose\(\) }; Start-Sleep -Milliseconds 50 }; exit 1" } | complete)
 		if $res.exit_code == 0 { return }

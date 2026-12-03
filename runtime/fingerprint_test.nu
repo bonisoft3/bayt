@@ -8,9 +8,12 @@
 # the git-mode path (ls-files).
 
 use std/assert
-use ./fingerprint.nu [closure-hash, closure-hash-try, manifest-root, scope-list]
+use ./fingerprint.nu [closure-hash, closure-hash-try, compute-fingerprint, manifest-fingerprint, manifest-root, outs-present, scope-list]
+use ./tools.nu [parse-httpcheck-args, parse-portcheck-port]
+use ./where.nu [resolve]
 
 const fp_nu = (path self | path dirname | path join "fingerprint.nu")
+const bayt_nu = (path self | path dirname | path dirname | path join "bayt.nu")
 
 def main [] {
 	print "Running fingerprint.nu tests...\n"
@@ -85,7 +88,12 @@ def main [] {
 	test_scope_list_unions_own_contexts_and_deps
 	if $nu.os-info.name != "windows" {
 		test_stamped_transitive_dep_is_not_walked
+		test_docker_xattr_reads_project_relative_path
 	}
+	test_unexpanded_root_and_dot_dep_dir
+	test_outs_present_symlinks_braces_and_route_parens
+	test_extensionless_manifest_plan_and_json_stamp_file
+	test_where_unknown_target_and_microcheck_arg_parsing
 
 	print "\nAll fingerprint.nu tests passed!"
 }
@@ -1105,5 +1113,169 @@ def test_stamped_transitive_dep_is_not_walked [] {
 	rm -rf $tmp
 	assert equal $with_stamp.exit 0 $"stamped C should not be walked: ($with_stamp.stderr)"
 	assert equal $with_stamp.stdout $baseline.stdout
+	print "  ok\n"
+}
+
+def test_docker_xattr_reads_project_relative_path [] {
+	print "test --docker xattr reads project-joined file path..."
+	let has_xattr = (which xattr | is-not-empty)
+	let has_setfattr = ((which getfattr | is-not-empty) and (which setfattr | is-not-empty))
+	if not ($has_xattr or $has_setfattr) {
+		print "  skip (no xattr CLI)\n"
+		return
+	}
+	let tmp = (make-tmp)
+	let sub = ($tmp | path join "sub")
+	mkdir $sub
+	let f = ($sub | path join "f.txt")
+	"payload\n" | save -f $f
+	let before = (compute-fingerprint ["f.txt"] [] true $tmp $sub)
+	let wrote = if $has_xattr {
+		(do { ^xattr -w user.bayt_test v1 $f } | complete).exit_code == 0
+	} else {
+		(do { ^setfattr -n user.bayt_test -v v1 $f } | complete).exit_code == 0
+	}
+	if $wrote {
+		let after = (compute-fingerprint ["f.txt"] [] true $tmp $sub)
+		assert not equal $before.hash $after.hash "xattr on file outside cwd must enter --docker hash"
+	}
+	rm -rf $tmp
+	print "  ok\n"
+}
+
+def test_unexpanded_root_and_dot_dep_dir [] {
+	print "test unexpanded root and '.' dep dir normalize cleanly..."
+	let tmp = (make-tmp)
+	mkdir ($tmp | path join "src") ($tmp | path join ".bayt")
+	"hello\n" | save -f ($tmp | path join "src/a.txt")
+	let direct = (do { cd $tmp; compute-fingerprint ["src/**/*.txt"] [] false "." "." })
+	assert (($direct.hash | str length) == 64)
+
+	{name: "leaf", dir: ".", srcs: {globs: ["src/a.txt"], exclude: []}, outs: {globs: [], exclude: []}, state: {globs: []}, chainedDeps: [], cmds: []}
+		| to json | save -f ($tmp | path join ".bayt/bayt.leaf.json")
+	{name: "top", dir: ".", srcs: {globs: [], exclude: []}, outs: {globs: [], exclude: []}, state: {globs: []}, chainedDeps: [{name: "leaf", dir: "."}], cmds: []}
+		| to json | save -f ($tmp | path join ".bayt/bayt.top.json")
+	let res = (do {
+		cd $tmp
+		closure-hash-try ".bayt/bayt.top.json" "" false {} "" false false {} null {
+			root: ".", project: ".", paths: ["src/a.txt"], excludes: [], outs: [], contexts: [], invocation: [],
+			deps: [{manifest: ".bayt/bayt.leaf.json", view: "", dir: ".", stamp: ".task/bayt/leaf.hash"}]
+		}
+	})
+	let mfp = (do {
+		cd $tmp
+		manifest-fingerprint {root: ".", project: ".", paths: ["src/a.txt"], excludes: [], outs: [], contexts: [], deps: []}
+	})
+	rm -rf $tmp
+	assert $res.ok $res.err
+	assert (($mfp.hash | str length) == 64)
+	print "  ok\n"
+}
+
+def test_outs_present_symlinks_braces_and_route_parens [] {
+	print "test outs-present handles symlinks, brace alternation, and route-group parens..."
+	let tmp = (make-tmp)
+	mkdir ($tmp | path join "dist") ($tmp | path join "app/(auth)") ($tmp | path join "app/[slug]")
+	"mjs\n" | save -f ($tmp | path join "dist/index.mjs")
+	"page\n" | save -f ($tmp | path join "app/(auth)/page.js")
+	"slug\n" | save -f ($tmp | path join "app/[slug]/item.js")
+	if $nu.os-info.name != "windows" {
+		^ln -s "dist/index.mjs" ($tmp | path join "link_file")
+		^ln -s "dist" ($tmp | path join "link_dir")
+		^ln -s "dist/does-not-exist" ($tmp | path join "dangling_link")
+		^mkfifo ($tmp | path join "named_pipe")
+	}
+	do {
+		cd $tmp
+		assert (outs-present ["dist/index.{js,mjs}" "app/(auth)/page.js" "app/(auth)/**/*.js"])
+		assert (not (outs-present ["dist/missing.{js,mjs}"]))
+		assert (not (outs-present ["app/(auth)/missing.js"]))
+		if $nu.os-info.name != "windows" {
+			assert (outs-present ['app/\[slug\]/*.js' 'app/\(auth\)/page.js'])
+			assert (not (outs-present ['app/\(auth\)/missing.js']))
+			assert (outs-present ["link_file" "link_dir"])
+			assert (not (outs-present ["dangling_link"]))
+			assert (not (outs-present ["named_pipe"]))
+			assert (not (outs-present ["named_pip*"]))
+		}
+	}
+	rm -rf $tmp
+	print "  ok\n"
+}
+
+def test_extensionless_manifest_plan_and_json_stamp_file [] {
+	print "test extensionless --manifest/--plan and .json/.yaml --stamp-file..."
+	let tmp = (make-tmp)
+	mkdir ($tmp | path join ".bayt")
+	"src\n" | save -f ($tmp | path join "a.txt")
+	let extless_manifest = ($tmp | path join "manifest_no_ext")
+	write-manifest $extless_manifest ["a.txt"]
+	let json_stamp = ($tmp | path join "stamp.json")
+	let w = (run-fp $tmp ["--manifest" $extless_manifest "--stamp-file" $json_stamp "--update-stamp"])
+	assert equal $w.exit 0 $w.stderr
+	let c = (run-fp $tmp ["--manifest" $extless_manifest "--stamp-file" $json_stamp])
+	assert equal $c.exit 0 $c.stderr
+
+	if $nu.os-info.name != "windows" {
+		let outside = (make-tmp)
+		let ext_manifest = ($outside | path join "external.bayt.json")
+		write-manifest $ext_manifest ["a.txt"] --name "linked"
+		^ln -s $ext_manifest ($tmp | path join ".bayt/bayt.linked.json")
+		let linked_fp = (run-fp $tmp ["-q" "--manifest" ".bayt/bayt.linked.json"])
+		assert equal $linked_fp.exit 0 $linked_fp.stderr
+		assert (($linked_fp.stdout | str trim | str length) == 64)
+		let bs_manifest = ($tmp | path join '.bayt/bayt.back\slash.json')
+		write-manifest $bs_manifest ["a.txt"] --name "bs"
+		let bs_fp1 = (run-fp $tmp ["-q" "--manifest" '.bayt/bayt.back\slash.json'])
+		write-manifest $bs_manifest ["a.txt"] --name "bs_edited"
+		let bs_fp2 = (run-fp $tmp ["-q" "--manifest" '.bayt/bayt.back\slash.json'])
+		assert equal $bs_fp1.exit 0 $bs_fp1.stderr
+		assert equal $bs_fp2.exit 0 $bs_fp2.stderr
+		assert not equal $bs_fp1.stdout $bs_fp2.stdout
+		rm -rf $outside
+	}
+
+	mkdir ($tmp | path join "docs")
+	"v1\n" | save -f ($tmp | path join "docs/draft[1.md")
+	write-manifest ($tmp | path join ".bayt/bayt.unclosed.json") ["docs/draft[1.md"] --name "unclosed"
+	let uc1 = (run-fp $tmp ["-q" "--manifest" ".bayt/bayt.unclosed.json"])
+	"v2\n" | save -f ($tmp | path join "docs/draft[1.md")
+	let uc2 = (run-fp $tmp ["-q" "--manifest" ".bayt/bayt.unclosed.json"])
+	assert equal $uc1.exit 0 $uc1.stderr
+	assert equal $uc2.exit 0 $uc2.stderr
+	assert not equal $uc1.stdout $uc2.stdout
+	if $nu.os-info.name != "windows" {
+		write-manifest ($tmp | path join ".bayt/bayt.esc-unclosed.json") ["a.txt" 'docs/draft\[1.md'] --name "esc-unclosed"
+		let esc1 = (run-fp $tmp ["-q" "--manifest" ".bayt/bayt.esc-unclosed.json"])
+		"v3\n" | save -f ($tmp | path join "docs/draft[1.md")
+		let esc2 = (run-fp $tmp ["-q" "--manifest" ".bayt/bayt.esc-unclosed.json"])
+		assert equal $esc1.exit 0 $esc1.stderr
+		assert equal $esc2.exit 0 $esc2.stderr
+		assert not equal $esc1.stdout $esc2.stdout
+	}
+
+	write-manifest ($tmp | path join ".bayt/bayt.release.json") ["a.txt"] --name "release"
+	let extless_plan = ($tmp | path join "bake_plan_tmp")
+	{
+		group: {depot-build: {targets: ["app"]}}
+		target: {app: {context: $tmp, target: "release", tags: ["r.example/app:ci"]}}
+	} | to json | save -f $extless_plan
+	let dp = (do { cd $tmp; ^$nu.current-exe $bayt_nu depot-plan --plan $extless_plan } | complete)
+	rm -rf $tmp
+	assert equal $dp.exit_code 0 $dp.stderr
+	assert ((($dp.stdout | from json) | first | get fingerprint | str length) == 64)
+	print "  ok\n"
+}
+
+def test_where_unknown_target_and_microcheck_arg_parsing [] {
+	print "test where.nu unknown target error and tools.nu microcheck arg parsing..."
+	let err = (try { resolve "bogus"; "" } catch { |e| $e.msg })
+	assert equal $err "bayt where: unknown target 'bogus' (want root|runtime)"
+
+	let parsed = (parse-httpcheck-args ["-H" "X-Token:abc" "-H" "Authorization: Bearer x:y" "http://127.0.0.1:8080/health"])
+	assert equal $parsed.headers ["X-Token" "abc" "Authorization" "Bearer x:y"]
+	assert equal $parsed.url "http://127.0.0.1:8080/health"
+	assert equal (parse-portcheck-port ["--port=8080"]) "8080"
+	assert equal (parse-portcheck-port ["--port" "9090"]) "9090"
 	print "  ok\n"
 }

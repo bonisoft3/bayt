@@ -12,6 +12,7 @@
 # Run with: nu cache_test.nu (from this directory).
 
 use std/assert
+use ./cache.nu [expand-globs, unsafe-rel-path?]
 
 const cache_nu = (path self | path dirname | path join "cache.nu")
 const fingerprint_nu = (path self | path dirname | path join "fingerprint.nu")
@@ -52,6 +53,12 @@ def main [] {
 	test_no_similar_flag_no_warm_restore
 	test_debug_log_records_decisions
 	test_similarity_picks_closest_among_candidates
+	test_cache_dir_with_wax_metacharacters_restores_status_and_gc
+	test_outs_exclude_shallower_than_glob_prefix_and_literal_out
+	test_readonly_outs_restore_and_corrupt_warm_entry_reports_miss
+	test_unsafe_rel_path_allows_catchall_routes_and_blocks_traversal
+	test_extensionless_manifest_and_json_stamp_in_cache
+	test_restore_preserves_conflicting_directory_and_anchored_excludes
 
 	print "\nAll cache.nu tests passed!"
 }
@@ -185,19 +192,21 @@ def test_outs_exclude_under_a_glob_prefix [] {
 		project: "test_proj"
 		dir: ""
 		srcs: {globs: ["input.txt"], exclude: []}
-		outs: {globs: ["build/**/*"], exclude: ["build/distributions/**"]}
+		outs: {globs: ["build/**/*"], exclude: ["build/distributions/**", "build/a**b.js"]}
 		state: {globs: []}
 		chainedDeps: []
 		cmds: []
 	} | to json | save -f $fix.manifest
 
-	let r = (run-cache $fix [sh -c "mkdir -p build/libs build/distributions && echo j > build/libs/a.jar && echo t > build/distributions/a.tar"])
+	let r = (run-cache $fix [sh -c "mkdir -p build/libs build/distributions build/a/nest && echo j > build/libs/a.jar && echo t > build/distributions/a.tar && echo n > build/a/nest/b.js && echo x > build/axb.js"])
 	assert ($r.exit == 0) $"unexpected exit: ($r.exit)"
 
 	let entries = (glob (cache-pat $fix.cache "*/*") | where { |p| ($p | path type) == "dir" and not ($p | str contains "_tmp") })
 	let stored = (open (($entries | first) | path join "outs.manifest.json") | get path)
 	assert ("build/libs/a.jar" in $stored) $"the jar should be stored: ($stored)"
 	assert (not ("build/distributions/a.tar" in $stored)) $"the excluded archive must not be stored: ($stored)"
+	assert ("build/a/nest/b.js" in $stored) $"embedded ** must not exclude nested segment: ($stored)"
+	assert (not ("build/axb.js" in $stored)) $"embedded ** should exclude same-segment match: ($stored)"
 	print "  ok\n"
 }
 
@@ -1098,5 +1107,238 @@ def test_failed_cmd_does_not_pollute_cache [] {
 		| where { |p| ($p | path type) == "dir" and not ($p | str contains "_tmp") }
 	)
 	assert (($entries | is-empty)) "no entry should be published for a failed cmd"
+	print "  ok\n"
+}
+
+def test_cache_dir_with_wax_metacharacters_restores_status_and_gc [] {
+	print "test cache paths with wax metacharacters restore, status, and gc cleanly..."
+	let outer = (mktemp -d)
+	let proj = ($outer | path join "alice (corp)" "proj[1]" "{a}")
+	let cache = ($outer | path join "cache (corp)" "[1]" "{b}")
+	mkdir $proj $cache
+	"hello\n" | save -f ($proj | path join "input.txt")
+	let fix = {
+		manifest: ($proj | path join "manifest.json")
+		input:    ($proj | path join "input.txt")
+		output:   ($proj | path join "output.txt")
+		project:  $proj
+		cache:    $cache
+	}
+	{
+		name: "test", project: "test_proj", dir: ""
+		srcs: {globs: ["input.txt"], exclude: []}
+		outs: {globs: ["output.txt"], exclude: []}
+		state: {globs: []}, chainedDeps: [], cmds: []
+	} | to json | save -f $fix.manifest
+
+	let st_empty = (with-env {BAYT_CACHE_DIR: $cache} { do { ^nu $cache_nu status } | complete })
+	assert equal $st_empty.exit_code 0 $st_empty.stderr
+
+	let r1 = (run-cache $fix [sh -c "echo saved > output.txt"] --full)
+	assert equal $r1.exit 0
+	rm $fix.output
+
+	let r2 = (run-cache $fix [sh -c "echo SHOULD_NOT_RUN; exit 99"] --full)
+	assert equal $r2.exit 0
+	assert equal (open --raw $fix.output | str trim) "saved"
+
+	let st_pop = (with-env {BAYT_CACHE_DIR: $cache} { do { ^nu $cache_nu status } | complete })
+	let gc_pop = (with-env {BAYT_CACHE_DIR: $cache} { do { ^nu $cache_nu gc } | complete })
+	rm -rf $outer
+	assert equal $st_pop.exit_code 0 $st_pop.stderr
+	assert equal $gc_pop.exit_code 0 $gc_pop.stderr
+	print "  ok\n"
+}
+
+def test_outs_exclude_shallower_than_glob_prefix_and_literal_out [] {
+	print "test outs.exclude filters shallower wildcard prefixes and literal outs..."
+	let fix = (make-fixture)
+	{
+		name: "test", project: "test_proj", dir: ""
+		srcs: {globs: ["input.txt"], exclude: []}
+		outs: {
+			globs: ["build/libs/**/*" "build/secret.txt" "app/[...slug]/page.js" "app/(auth)/page.js"]
+			exclude: ["build/**/*.map" "build/secret.txt"]
+		}
+		state: {globs: []}, chainedDeps: [], cmds: []
+	} | to json | save -f $fix.manifest
+
+	let r = (run-cache $fix [sh -c "mkdir -p build/libs 'app/[...slug]' 'app/(auth)' && echo j > build/libs/a.jar && echo m > build/libs/a.map && echo s > build/secret.txt && echo slug > 'app/[...slug]/page.js' && echo auth > 'app/(auth)/page.js'"])
+	assert equal $r.exit 0
+
+	let entries = (glob (cache-pat $fix.cache "*/*") | where { |p| ($p | path type) == "dir" and not ($p | str contains "_tmp") })
+	let stored = (open --raw (($entries | first) | path join "outs.manifest.json") | from json | get path)
+	rm -rf $fix.project $fix.cache
+	assert ("build/libs/a.jar" in $stored) $"expected jar in ($stored)"
+	assert ("app/[...slug]/page.js" in $stored) $"expected catch-all route in ($stored)"
+	assert ("app/(auth)/page.js" in $stored) $"expected route-group out in ($stored)"
+	assert (not ("build/libs/a.map" in $stored)) $"shallower exclude must drop map: ($stored)"
+	assert (not ("build/secret.txt" in $stored)) $"exclude must drop literal out: ($stored)"
+	print "  ok\n"
+}
+
+def test_readonly_outs_restore_and_corrupt_warm_entry_reports_miss [] {
+	print "test read-only outs restore cleanly and corrupt warm entry logs MISS..."
+	let fix = (make-fixture)
+	"v1\n" | save -f $fix.input
+	let r1 = (run-cache $fix [sh -c "echo readonly-v1 > output.txt && chmod 0444 output.txt"])
+	assert equal $r1.exit 0
+
+	# Overwrite read-only workspace file on exact hit.
+	^chmod 0644 $fix.output
+	"stale\n" | save -f $fix.output
+	^chmod 0444 $fix.output
+	let hit = (run-cache $fix [sh -c "exit 99"] --full)
+	assert equal $hit.exit 0
+	assert equal (open --raw $fix.output | str trim) "readonly-v1"
+
+	# Corrupt the stored entry, switch input so exact misses and --similar picks it.
+	let payloads = (glob (cache-pat $fix.cache "*/*/outs/**/*") --no-dir)
+	^chmod 0644 ($payloads | first)
+	"" | save -f ($payloads | first)
+	"v2\n" | save -f $fix.input
+	^chmod 0644 $fix.output
+	rm $fix.output
+	let log = ($fix.project | path join "debug.jsonl")
+	let miss = (run-cache $fix [sh -c "echo fresh-v2 > output.txt"] --similar --debug $log)
+	let rec = (read-debug-log $log | first)
+	rm -rf $fix.project $fix.cache
+	assert equal $miss.exit 0
+	assert equal $rec.status "MISS" $"corrupt warm entry must report MISS, got ($rec.status)"
+	print "  ok\n"
+}
+
+def test_unsafe_rel_path_allows_catchall_routes_and_blocks_traversal [] {
+	print "test unsafe-rel-path? permits [...slug] and blocks traversal/rooted paths..."
+	assert (not (unsafe-rel-path? "app/[...slug]/page.js"))
+	assert (not (unsafe-rel-path? "chunks/a..b.js"))
+	assert (unsafe-rel-path? "../escape.js")
+	assert (unsafe-rel-path? ".../escape.js")
+	assert (unsafe-rel-path? "..../escape.js")
+	assert (unsafe-rel-path? "a/.../b.js")
+	assert (unsafe-rel-path? "./a.js")
+	assert (unsafe-rel-path? "a/../b.js")
+	assert (unsafe-rel-path? 'a\..\b.js')
+	assert (unsafe-rel-path? "/etc/passwd")
+	assert (unsafe-rel-path? "C:/Windows/win.ini")
+	assert (unsafe-rel-path? "")
+	print "  ok\n"
+}
+
+def test_extensionless_manifest_and_json_stamp_in_cache [] {
+	print "test cache run/check handles extensionless manifest and .json stamp..."
+	let fix = (make-fixture)
+	let extless = ($fix.project | path join "manifest_tmp")
+	mv $fix.manifest $extless
+	let fix = ($fix | upsert manifest $extless)
+	let r = (run-cache $fix [sh -c "echo cached > output.txt"] --full)
+	assert equal $r.exit 0
+	rm $fix.output
+	let chk = (with-env {BAYT_CACHE_DIR: $fix.cache} {
+		do { cd $fix.project; ^nu $cache_nu check --manifest $extless --stamp-file .task/bayt/test.json --outs-only } | complete
+	})
+	let chk2 = (with-env {BAYT_CACHE_DIR: $fix.cache} {
+		do { cd $fix.project; ^nu $cache_nu check --manifest $extless --stamp-file .task/bayt/test.json --outs-only } | complete
+	})
+	rm -rf $fix.project $fix.cache
+	assert equal $chk.exit_code 10 $chk.stderr
+	assert equal $chk2.exit_code 10 $chk2.stderr
+	print "  ok\n"
+}
+
+def test_restore_preserves_conflicting_directory_and_anchored_excludes [] {
+	print "test restore keeps existing directory on file-vs-dir conflict and preserves root-anchored excludes..."
+	let fix = (make-fixture)
+	"v1\n" | save -f $fix.input
+	let r1 = (run-cache $fix [sh -c "echo file-v1 > output.txt"])
+	assert equal $r1.exit 0
+
+	# Replace output.txt with a directory holding an undeclared file; warm restore
+	# must degrade to MISS without deleting the directory or its contents.
+	rm $fix.output
+	mkdir $fix.output
+	"keep-me\n" | save -f ($fix.output | path join "precious.txt")
+	"v2\n" | save -f $fix.input
+	let log = ($fix.project | path join "debug.jsonl")
+	let r2 = (run-cache $fix [sh -c "test -f output.txt/precious.txt"] --similar --debug $log)
+	let rec = (read-debug-log $log | first)
+	assert equal $r2.exit 0 "conflicting directory and its contents must survive warm restore"
+	assert equal $rec.status "MISS" $"file-vs-dir conflict must degrade to MISS, got ($rec.status)"
+
+	if $nu.os-info.name != "windows" {
+		let shared = (mktemp -d)
+		"shared-v0\n" | save -f ($shared | path join "out.txt")
+		let fix_sym = (make-fixture)
+		{
+			name: "test", project: "test_proj", dir: ""
+			srcs: {globs: ["input.txt"], exclude: []}
+			outs: {globs: ["dist/out.txt"], exclude: []}
+			state: {globs: []}, chainedDeps: [], cmds: []
+		} | to json | save -f $fix_sym.manifest
+		let rs1 = (run-cache $fix_sym [sh -c "mkdir -p dist && echo cached > dist/out.txt"] --full)
+		assert equal $rs1.exit 0
+		rm -rf ($fix_sym.project | path join "dist")
+		^ln -s $shared ($fix_sym.project | path join "dist")
+		let sym_log = ($fix_sym.project | path join "sym-debug.jsonl")
+		let rs2 = (run-cache $fix_sym [sh -c "true"] --full --debug $sym_log)
+		let sym_rec = (read-debug-log $sym_log | first)
+		let shared_after = (open --raw ($shared | path join "out.txt"))
+		rm -rf $fix_sym.project $fix_sym.cache $shared
+		assert equal $rs2.exit 0
+		assert equal $sym_rec.status "MISS" $"symlinked output dir outside workspace must MISS, got ($sym_rec.status)"
+		assert equal $shared_after "shared-v0\n" "restore must not write through symlinked dir outside workspace"
+	}
+
+	# Root-anchored `/keep` must exclude root `keep` while keeping `build/keep`,
+	# and basename excludes with parens (`foo(bar)`) or unclosed `[` must not break `wax`.
+	let fix2 = (make-fixture)
+	let slug_glob = if $nu.os-info.name == "windows" { [] } else { ['app/\[slug\]/*.js' 'app/\(auth\)/page.js'] }
+	{
+		name: "test", project: "test_proj", dir: ""
+		srcs: {globs: ["input.txt"], exclude: []}
+		outs: {globs: (["keep" "build/**/*" "build/{id}/**/*" "[ab].txt"] | append $slug_glob), exclude: ["/keep" "foo(bar)" "unclosed[" "build/sub/file"]}
+		state: {globs: []}, chainedDeps: [], cmds: []
+	} | to json | save -f $fix2.manifest
+	let r3 = (run-cache $fix2 [sh -c "mkdir -p build 'build/{id}/sub' 'app/[slug]' 'app/(auth)' && echo root > keep && echo nested > build/keep && echo drop > 'build/foo(bar)' && echo keep_id > 'build/{id}/sub/file' && echo lit > '[ab].txt' && echo a > a.txt && echo b > b.txt && echo s > 'app/[slug]/item.js' && echo p > 'app/(auth)/page.js'"])
+	assert equal $r3.exit 0
+	let entries = (glob (cache-pat $fix2.cache "*/*") | where { |p| ($p | path type) == "dir" and not ($p | str contains "_tmp") })
+	let stored = (open --raw (($entries | first) | path join "outs.manifest.json") | from json | get path)
+	rm -rf $fix.project $fix.cache $fix2.project $fix2.cache
+	assert ("build/keep" in $stored) $"root-anchored /keep must not drop build/keep: ($stored)"
+	assert ("build/{id}/sub/file" in $stored) $"exclude build/sub/file must not prune build-id/sub/file: ($stored)"
+	assert (not ("keep" in $stored)) $"root-anchored /keep must drop root keep: ($stored)"
+	assert (not ("build/foo(bar)" in $stored)) $"paren basename exclude must drop foo-bar: ($stored)"
+	for f in ["[ab].txt" "a.txt" "b.txt"] {
+		assert ($f in $stored) $"bracket glob must preserve both literal and glob matches ($f): ($stored)"
+	}
+	if $nu.os-info.name != "windows" {
+		assert ("app/[slug]/item.js" in $stored) $"escaped POSIX bracket glob must store app/[slug]/item.js: ($stored)"
+		assert ("app/(auth)/page.js" in $stored) $"escaped literal wax pattern must store route-group page: ($stored)"
+		let esc_dir = (mktemp -d)
+		mkdir ($esc_dir | path join "dist/[slug]")
+		"drop" | save ($esc_dir | path join "dist/[slug]/a.js")
+		"drop2" | save ($esc_dir | path join "[slug].txt")
+		"keep" | save ($esc_dir | path join "s.txt")
+		let esc_kept = (do { cd $esc_dir; expand-globs ["**/*"] ['dist/\[slug\]/*.js' '\[slug\].txt'] | each { path relative-to $esc_dir } })
+		rm -rf $esc_dir
+		assert equal $esc_kept ["s.txt"]
+	}
+
+	let caret_dir = (mktemp -d)
+	for f in ["a" "b" "c"] { $f | save ($caret_dir | path join $f) }
+	mkdir ($caret_dir | path join "dist/cache")
+	"cached" | save ($caret_dir | path join "dist/cache/data")
+	let caret_kept = (do { cd $caret_dir; expand-globs ["*"] ["[^a]"] | each { path basename } })
+	let slash_kept = (do { cd $caret_dir; expand-globs ["**/*"] ["a/**" "dist/**"] | each { path basename } | sort })
+	let anc_excl = (do { cd $caret_dir; expand-globs ["dist/cache/**/*"] ["dist/cache"] })
+	"nested-a" | save ($caret_dir | path join "dist/a")
+	let dot_lit = (do { cd $caret_dir; expand-globs ["./a"] ["./a"] })
+	let dot_anchored = (do { cd $caret_dir; expand-globs ["a" "dist/a"] ["./a"] | each { path relative-to $caret_dir } })
+	rm -rf $caret_dir
+	assert equal $caret_kept ["a"]
+	assert equal $slash_kept ["a" "b" "c"]
+	assert equal $anc_excl []
+	assert equal $dot_lit []
+	assert equal $dot_anchored [("dist" | path join "a")]
 	print "  ok\n"
 }

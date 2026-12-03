@@ -44,13 +44,13 @@ export def parse-file [text: string, base: string, flavor: string = "git"]: noth
       # The last segment, when it globs nothing, is a basename every matching
       # path must have — the index key. `**` and friends leave it null.
       let last = ($trimmed | split row "/" | last)
-      let name = if ($last =~ '[*?\[]') { null } else { $last }
+      let name = if ($last =~ '[*?\[\\]') { null } else { $last }
       # `*.ext` is the other shape that pins something a path must end with.
       # Indexing it the same way keeps the always-test list to real globs.
       # The extension must hold no dot of its own: the lookup keys on the text
       # after the LAST dot, so `*.tar.gz` would index under `tar.gz` and never be
       # found under `gz`. Those fall through to `always` and match by regex.
-      let ext = if $name == null and ($last =~ '^\*\.[^*?\[/.]+$') {
+      let ext = if $name == null and ($last =~ '^\*\.[^*?\[/.\\]+$') {
         $last | str substring 2..
       } else { null }
       {base: $base, negate: $neg, dir_only: $dir_only, name: $name, ext: $ext, re: (to-regex $trimmed $flavor)}
@@ -60,7 +60,7 @@ export def parse-file [text: string, base: string, flavor: string = "git"]: noth
 }
 
 # Glob to anchored regex. Segment-aware: `*`/`?` stop at `/`, `**` does not.
-export def to-regex [pat: string, flavor: string = "git"]: nothing -> string {
+export def to-regex [pat: string, flavor: string = "git", --literal-unclosed]: nothing -> string {
   # dockerignore patterns are always context-root relative, so they anchor
   # unconditionally; git's anchoring rule is in the header contract.
   let inner = ($pat | str trim --left --char '/')
@@ -73,39 +73,130 @@ export def to-regex [pat: string, flavor: string = "git"]: nothing -> string {
   while $i < $n {
     let c = ($chars | get $i)
     if $c == "*" {
-      let star2 = ($i + 1 < $n) and (($chars | get ($i + 1)) == "*")
-      if $star2 {
+      mut end = ($i + 1)
+      while $end < $n and (($chars | get $end) == "*") {
+        $end = $end + 1
+      }
+      let at_seg_start = ($i == 0) or (($chars | get ($i - 1)) == "/")
+      let at_seg_end = ($end == $n) or (($chars | get $end) == "/")
+      if ($end - $i) >= 2 and (($flavor == "docker") or ($at_seg_start and $at_seg_end)) {
         # `**/` consumes any number of leading segments (including none);
-        # a trailing `**` swallows the rest of the path.
-        let slash3 = ($i + 2 < $n) and (($chars | get ($i + 2)) == "/")
-        if $slash3 {
+        # a trailing `**` (or mid-segment `**` in dockerignore) crosses `/`.
+        if ($end < $n) and (($chars | get $end) == "/") {
           $out = $out + "(?:.*/)?"
-          $i = $i + 3
+          $i = $end + 1
         } else {
           $out = $out + ".*"
-          $i = $i + 2
+          $i = $end
         }
       } else {
         $out = $out + "[^/]*"
-        $i = $i + 1
+        $i = $end
       }
     } else if $c == "?" {
       $out = $out + "[^/]"
       $i = $i + 1
     } else if $c == "[" {
-      # Character class passes through; `!` negation becomes regex `^`.
+      # gitignore bracket expression (`wildmatch`): POSIX classes (`[:alpha:]`),
+      # leading `]`, `\` escapes, `!`/`^` negation, and reversed ranges (`[z-a]`
+      # matches `z` only); never matches `/`. Unclosed `[` or unknown `[:...:]`
+      # aborts matching (`WM_ABORT_ALL`).
+      let esc_cc = { |ch: string| if ($ch =~ '[a-zA-Z0-9_<>;:@=!]') { $ch } else { '\' + $ch } }
       mut j = ($i + 1)
-      mut cls = "["
-      if $j < $n and (($chars | get $j) == "!") { $cls = $cls + "^"; $j = $j + 1 }
+      let neg = ($j < $n and ((($chars | get $j) == "!") or (($chars | get $j) == "^")))
+      if $neg { $j = $j + 1 }
+      mut body = ""
+      mut first = true
       mut closed = false
-      while $j < $n and not $closed {
+      mut invalid = false
+      while $j < $n and (not $closed) {
         let cc = ($chars | get $j)
-        if $cc == "]" { $closed = true } else { $cls = $cls + $cc }
-        $j = $j + 1
+        if $cc == "/" and $literal_unclosed {
+          break
+        } else if $cc == "]" and (not $first) {
+          $closed = true
+          $j = $j + 1
+        } else if $cc == "[" and ($j + 1) < $n and (($chars | get ($j + 1)) == ":") {
+          mut k = ($j + 2)
+          while ($k + 1) < $n and not ((($chars | get $k) == ":") and (($chars | get ($k + 1)) == "]")) {
+            $k = $k + 1
+          }
+          if ($k + 1) < $n and (($chars | get $k) == ":") and (($chars | get ($k + 1)) == "]") {
+            let pname = ($chars | skip ($j + 2) | take ($k - $j - 2) | str join "")
+            if ($pname =~ '^(?:alnum|alpha|blank|cntrl|digit|graph|lower|print|punct|space|upper|xdigit)$') {
+              $body = $body + $"[:($pname):]"
+            } else {
+              $invalid = true
+              break
+            }
+            $first = false
+            $j = $k + 2
+          } else {
+            $body = $body + '\['
+            $first = false
+            $j = $j + 1
+          }
+        } else {
+          mut lo = ""
+          if $cc == '\' {
+            if ($j + 1) >= $n {
+              $invalid = true
+              break
+            }
+            $lo = ($chars | get ($j + 1))
+            $j = $j + 2
+          } else {
+            $lo = $cc
+            $j = $j + 1
+          }
+          $first = false
+          if ($j + 1) < $n and (($chars | get $j) == "-") and (($chars | get ($j + 1)) != "]") {
+            $j = $j + 1
+            mut hi = ""
+            if ($chars | get $j) == '\' {
+              if ($j + 1) >= $n {
+                $invalid = true
+                break
+              }
+              $hi = ($chars | get ($j + 1))
+              $j = $j + 2
+            } else {
+              $hi = ($chars | get $j)
+              $j = $j + 1
+            }
+            if $lo <= $hi {
+              $body = $body + (do $esc_cc $lo) + "-" + (do $esc_cc $hi)
+            } else {
+              $body = $body + (do $esc_cc $lo)
+            }
+          } else {
+            $body = $body + (do $esc_cc $lo)
+          }
+        }
       }
-      $out = $out + (if $closed { $cls + "]" } else { '\[' })
-      $i = if $closed { $j } else { $i + 1 }
-    } else if ($c =~ '[a-zA-Z0-9_/-]') {
+      if $invalid {
+        return '\A\z.'
+      } else if (not $closed) and $literal_unclosed {
+        $out = $out + '\['
+        $i = $i + 1
+      } else if (not $closed) {
+        return '\A\z.'
+      } else {
+        let expr = if $neg { $"[^/($body)]" } else { $"[[($body)]--[/]]" }
+        if not (try { "" =~ $expr; true } catch { false }) {
+          return '\A\z.'
+        }
+        $out = $out + $expr
+        $i = $j
+      }
+    } else if $c == '\' {
+      if ($i + 1) >= $n {
+        return '\A\z.'
+      }
+      let nx = ($chars | get ($i + 1))
+      $out = $out + (if ($nx =~ '[a-zA-Z0-9_/<>-]') { $nx } else { '\' + $nx })
+      $i = $i + 2
+    } else if ($c =~ '[a-zA-Z0-9_/<>-]') {
       $out = $out + $c
       $i = $i + 1
     } else {
@@ -151,7 +242,7 @@ export def compile-rules [rules: list<record>]: nothing -> list<record> {
       rules: $g.rs
     } }
   # Shallowest base first: a deeper ignore file overrides a shallower one.
-  | sort-by { |g| $g.base | split row "/" | length }
+  | sort-by { |g| if $g.base == "" { 0 } else { $g.base | split row "/" | length } }
 }
 
 # Last match wins, across bases shallowest-first and within a base in file
@@ -244,8 +335,9 @@ def git-enumerate [root: string, subs: list<string>]: nothing -> any {
 # scope is enumerated once per invocation, which is the point: a deep graph
 # otherwise names the same directory once per dependent.
 def norm-segs [s: string]: nothing -> list<string> {
+  let posix = if $nu.os-info.name == "windows" { $s | str replace -a '\' '/' } else { $s }
   mut st = []
-  for seg in ($s | split row "/" | where { |x| not ($x | is-empty) and $x != "." }) {
+  for seg in ($posix | split row "/" | where { |x| not ($x | is-empty) and $x != "." }) {
     if $seg == ".." and (not ($st | is-empty)) and (($st | last) != "..") {
       $st = ($st | drop 1)
     } else {

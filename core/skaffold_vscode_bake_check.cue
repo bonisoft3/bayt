@@ -110,6 +110,37 @@ _v2_vs: files: test: version:  "2.0.0"
 // release is filtered out — gen_vscode emits only build/test.
 _v2_vs: files: {[!~"^(build|test)$"]: _|_}
 
+// --- V3: multi-cmd build target escapes `$` and `` ` `` inside the POSIX
+// `sh -c` joiner and single-quotes the `pwsh -c` arm so neither outer shell
+// expands `$env.FOO` or `` `uname` `` before the inner shell sees them.
+_v3: #project & {
+	name: "v3"
+	dir:  "v3"
+	targets: {
+		"build": {
+			dockerfile: nubox
+			cmd: {
+				"first":  {shell: "nu", do: "print $env.FOO"}
+				"second": {shell: "sh", do: "echo don’t ‛x `uname`"}
+			}
+			vscode: group: {kind: "build", isDefault: true}
+		}
+	}
+}
+_v3_vs: (#vscodeGen & {project: _v3, depManifests: {}})
+_v3_vs: files: build: tasks: [{
+	label:   "build"
+	type:    "shell"
+	command: "mise x -- sh"
+	args: ["-c", "nu -c \"print \\$env.FOO\" && sh -c \"echo don’t ‛x \\`uname\\`\""]
+	windows: {
+		command: "mise x -- pwsh"
+		args: ["-c", "nu -c 'print $env.FOO' && sh -c 'echo don’’t ‛‛x `uname`'"]
+	}
+	options: cwd: "${workspaceFolder}/v3"
+	group: {kind: "build", isDefault: true}
+}]
+
 // ============================================================================
 // #bakeGen
 // ============================================================================
@@ -156,6 +187,7 @@ Tests: skaffold_vscode_bake: {
 	s2:  {project: _s2, out: _s2_sk}
 	v1:  {project: _v1, out: _v1_vs}
 	v2:  {project: _v2, out: _v2_vs}
+	v3:  {project: _v3, out: _v3_vs}
 	bk1: {project: _bk1, out: _bk1_bk}
 	bk2: {project: _bk2, out: _bk2_bk}
 }

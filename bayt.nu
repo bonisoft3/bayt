@@ -76,7 +76,7 @@ def "main depot-plan" [
 	use core/depot.nu [depot-targets]
 	use runtime/fingerprint.nu [closure-hash-try, resolve-manifest, scope-list]
 	use runtime/ignore.nu [enumerate-scopes-isolated]
-	let evaluated = (open $plan)
+	let evaluated = (open --raw $plan | from json)
 	let targets = (depot-targets $evaluated)
 	let planned = ($targets | each { |t|
 		let entry = (try {

@@ -32,7 +32,7 @@
 # `gradle/lib[s].versions.toml`); classing those as literals drops them from
 # every fingerprint, since a literal must exist on disk to count.
 def is-glob [p: string]: nothing -> bool {
-  ($p | str contains "*") or ($p | str contains "?") or ($p | str contains "[")
+  ($p | str contains "*") or ($p | str contains "?") or ($p =~ '\\\[') or ($p =~ '\[[!^]?\]?[^/\]]*\]')
 }
 
 use ./tools.nu [libc-flavor]
@@ -155,7 +155,7 @@ def path-tool-trees [files: list<string>, project: string]: nothing -> list<reco
 export def load-index [root: string]: nothing -> record {
   let f = ($root | path expand | path join ".task/bayt/index")
   if ($f | path exists) {
-    try { open $f | from json } catch { {} }
+    try { open --raw $f | from json } catch { {} }
   } else { {} }
 }
 
@@ -165,7 +165,7 @@ def update-index [root: string, entries: record]: nothing -> nothing {
   let dir = ($root | path expand | path join ".task/bayt")
   mkdir $dir
   let f = ($dir | path join "index")
-  let current = if ($f | path exists) { try { open $f | from json } catch { {} } } else { {} }
+  let current = if ($f | path exists) { try { open --raw $f | from json } catch { {} } } else { {} }
   let merged = ($current | merge $entries)
   let tmp = (mktemp --tmpdir-path $dir "index.XXXXXX")
   $merged | to json | save -f $tmp
@@ -217,9 +217,12 @@ def compute-fingerprint-pure [
   # ignore rules and excludes apply to what is under it. Only file literals
   # bypass them.
   let abs = { |p| $project | path join $p }
-  let dirs = ($plain | where { |p| (do $abs $p | path type) == "dir" } | each { |p| $"($p)/**/*" })
+  let esc_lit = { |p: string| $p | str replace -a '\' '\\' | str replace -a '[' '\[' | str replace -a '*' '\*' | str replace -a '?' '\?' }
+  let dirs = ($plain | where { |p| (do $abs $p | path type) == "dir" } | each { |p| $"((do $esc_lit $p))/**/*" })
+  let bracket_dirs = ($globs | where { |p| (not ($p =~ '[*?]')) and ((do $abs $p | path type) == "dir") } | each { |p| $"((do $esc_lit $p))/**/*" })
   let literals = ($plain | where { |p| (do $abs $p | path type) != "dir" })
-  let present_literals = ($literals | where { |p| (do $abs $p | path type) in ["file" "symlink"] })
+  let bracket_literals = ($globs | where { |p| (not ($p =~ '[*?]')) and ((do $abs $p | path type) in ["file" "symlink"]) })
+  let present_literals = (($literals | where { |p| (do $abs $p | path type) in ["file" "symlink"] }) ++ $bracket_literals)
   let missing = ($literals | where { |p| (do $abs $p | path type) not-in ["file" "symlink"] })
   if not ($missing | is-empty) {
     let n = ($missing | length)
@@ -233,17 +236,18 @@ def compute-fingerprint-pure [
   #
   # Literals bypass it: the Merkle-chain dep stamps live under the gitignored
   # `.task/`, and filtering them would break the chain.
-  let globs = ($globs ++ $dirs)
+  let root_exp = ($root | path expand)
+  let proj_exp = ($project | path expand)
+  let globs = ($globs ++ $dirs ++ $bracket_dirs)
   let matched = if ($globs | is-empty) { [] } else {
-    let here = ($project | path expand)
-    let scope = if $here == $root { "" } else { $here | str substring (($root | str length) + 1).. }
-    let res = (if ($globs | is-empty) { "" } else { $globs | each { |g| to-regex $g } | str join "|" })
+    let scope = if $proj_exp == $root_exp { "" } else { $proj_exp | path relative-to $root_exp }
+    let res = (if ($globs | is-empty) { "" } else { $globs | each { |g| to-regex --literal-unclosed $g } | str join "|" })
     let exres = (if ($excludes | is-empty) { "" } else { $excludes | each { |g| to-regex ($g | str trim --left --char '/') } | str join "|" })
     # Enumerated once per scope per invocation (see enumerate-scopes); a scope
     # the plan did not foresee is walked here. `default` would not do: its
     # argument is evaluated eagerly, so it would walk every scope regardless.
     let planned = ($trees | get -o ([$scope] | into cell-path))
-    let scoped = (if $planned == null { walk-scope $root $scope } else { $planned })
+    let scoped = (if $planned == null { walk-scope $root_exp $scope } else { $planned })
     let entries = ($scoped
     | each { |p| if ($scope | is-empty) { $p } else { $p | str substring (($scope | str length) + 1).. } })
     let after_inc = (if ($res | is-empty) { $entries } else { $entries | where { |p| $p =~ $res } })
@@ -276,8 +280,6 @@ def compute-fingerprint-pure [
   }
   let dep_hashes = ($dep_hashes ++ $tool_hashes)
 
-  let root_exp = ($root | path expand)
-  let proj_exp = ($project | path expand)
   let ri = (get-root-index $cur_indexes $root_exp $index)
   let idx = $ri.index
   $cur_indexes = $ri.indexes
@@ -339,7 +341,8 @@ def compute-fingerprint-pure [
   # scopes the hash.
   let windows = ($nu.os-info.name == "windows")
   let enriched = ($unique | each { |it|
-    let info = (ls --long --directory ($project | path join $it.path) | first)
+    let full = ($project | path join $it.path)
+    let info = (ls --long --directory $full | first)
     let mtime = ($info.modified | format date '%Y-%m-%dT%H:%M:%S.%9f')
     let size = ($info.size | into int)
     let base = {
@@ -351,7 +354,7 @@ def compute-fingerprint-pure [
       mtime:  $mtime
       size:   $size
     }
-    if ($xtool | is-empty) { $base } else { $base | insert xattr (read-xattrs $xtool $it.path) }
+    if ($xtool | is-empty) { $base } else { $base | insert xattr (read-xattrs $xtool $full) }
   })
   let file_list = ($enriched | each { |r|
     let x = ($r | get -o xattr)
@@ -387,23 +390,38 @@ def parse-list [s: string]: nothing -> list<string> {
   }
 }
 
-# True iff every glob in $pats resolves to ≥1 existing file. Cheap
+# Normalize a glob pattern for `wax`: POSIX slashes, literal route-group parens
+# (`(auth)`), `<`/`>`/`$`, and literal single-token braces (`{id}`) while keeping
+# `{a,b}` brace alternation intact.
+export def prep-wax [p: string]: nothing -> string {
+  let s = if $nu.os-info.name == "windows" { $p | str replace -a '\' '/' } else { $p }
+  $s
+  | str replace -a -r '\\([()<>$])|([()<>$])' '\$1$2'
+  | str replace -a -r '\\\{([^{},]*)\\\}|\{([^{},]*)\}' '\{$1$2\}'
+}
+
+def is-valid-out [p: string]: nothing -> bool {
+  ($p | path exists) and ((($p | path expand) | path type) in ["file" "dir"])
+}
+
+# True iff every glob in $pats resolves to ≥1 existing file or directory. Cheap
 # existence probe — the `generates:`-style check without content hashing.
 export def outs-present [pats: list<string>]: nothing -> bool {
   for p in $pats {
-    # Keep `path type` off globs.
-    let found = if ($p | str contains "*") or ($p | str contains "?") {
-      not ((glob $p --no-dir) | is-empty)
-    } else if (is-glob $p) {
+    let found = if (not ($p =~ '[*?]')) and (is-valid-out $p) {
+      true
+    } else if ($p =~ '[*?]') or ($p =~ '\{[^{}]*,[^{}]*\}') {
+      not ((glob (prep-wax $p) --no-dir | where { |m| is-valid-out $m }) | is-empty)
+    } else if ($p | str contains "[") {
       # Bracket-only pattern: the optional-file idiom. Zero matches is a
       # legitimate state (the file simply isn't part of this project), not
       # a missing output — probing it strictly would permanently fail the
       # status short-circuit of any target declaring an optional out.
       true
+    } else if ($nu.os-info.name != "windows") and ($p | str contains '\') {
+      not ((try { glob (prep-wax $p) --no-dir | where { |m| is-valid-out $m } } catch { [] }) | is-empty)
     } else {
-      # `path type` yields nothing for a missing path.
-      let t = ($p | path type | default "")
-      $t == "file" or $t == "dir"
+      false
     }
     if not $found { return false }
   }
@@ -429,10 +447,11 @@ def needs-own-walk [r: record]: nothing -> bool {
 }
 
 def own-walk-scopes [r: record]: nothing -> list<string> {
-  let rel = { |d| if ($d | path expand) == $r.root { "" } else {
-    $d | path expand | str substring (($r.root | str length) + 1).. } }
+  let root_exp = ($r.root | path expand)
+  let rel = { |d| if ($d | path expand) == $root_exp { "" } else {
+    ($d | path expand) | path relative-to $root_exp } }
   let own = if (needs-own-walk $r) { [(do $rel $r.project)] } else { [] }
-  let ctxs = (($r.contexts? | default []) | each { |d| do $rel ($r.root | path join $d) })
+  let ctxs = (($r.contexts? | default []) | each { |d| do $rel ($root_exp | path join $d) })
   ($own ++ $ctxs) | uniq | where { |s| not ($s | is-empty) }
 }
 
@@ -441,10 +460,11 @@ def own-walk-scopes [r: record]: nothing -> list<string> {
 # direct dep's project — for ensure-root-scopes and batch callers (depot-plan)
 # that enumerate several closures up front.
 export def scope-list [r: record, docker: bool = false, all_cmds: bool = false, walk: bool = false]: nothing -> list<string> {
-  let rel = { |d| if ($d | path expand) == $r.root { "" } else {
-    $d | path expand | str substring (($r.root | str length) + 1).. } }
+  let root_exp = ($r.root | path expand)
+  let rel = { |d| if ($d | path expand) == $root_exp { "" } else {
+    ($d | path expand) | path relative-to $root_exp } }
   let own = if (needs-own-walk $r) { [(do $rel $r.project)] } else { [] }
-  let ctxs = (($r.contexts? | default []) | each { |d| do $rel ($r.root | path join $d) })
+  let ctxs = (($r.contexts? | default []) | each { |d| do $rel ($root_exp | path join $d) })
   let deps = (($r.deps? | default [])
     | where { |d| not (dep-stamp-trusted? $d $docker $all_cmds $walk) }
     | each { |d| if $d.dir == "." { "" } else { $d.dir } })
@@ -557,15 +577,18 @@ export def closure-hash-try [
     $rr.val
   }
   let prep = (try {
-    let ri = (get-root-index $indexes $r.root $index)
+    let root_exp = ($r.root | path expand)
+    let ri = (get-root-index $indexes $root_exp $index)
     let sr = (ensure-root-scopes $r $docker $all_cmds $walk $trees $trees_by_root)
-    {ok: true, ri: $ri, sr: $sr}
+    {ok: true, root_exp: $root_exp, ri: $ri, sr: $sr}
   } catch { |err|
     {ok: false, err: ($err.rendered? | default $err.msg)}
   })
   if not $prep.ok {
     return {ok: false, err: $prep.err, hash: "", memo: $memo, index: $index, indexes: $indexes, dirty: $dirty, trees_by_root: $trees_by_root}
   }
+  let root_exp = $prep.root_exp
+  let root_cp = ([$root_exp] | into cell-path)
   let ri = $prep.ri
   let sr = $prep.sr
   if not $sr.ok {
@@ -579,9 +602,9 @@ export def closure-hash-try [
   if not $dr.ok {
     return {ok: false, err: $dr.err, hash: "", memo: $dr.memo, index: $ri.index, indexes: $dr.indexes, dirty: $dr.dirty, trees_by_root: $dr.trees_by_root}
   }
-  let root_trees = (($dr.trees_by_root | get ([$r.root] | into cell-path)).trees)
+  let root_trees = (($dr.trees_by_root | get $root_cp).trees)
   let ctx_res = (try {
-    {ok: true, ctx: (context-hashes $r.contexts $docker $r.root {} $root_trees $dr.indexes $dr.dirty)}
+    {ok: true, ctx: (context-hashes $r.contexts $docker $root_exp {} $root_trees $dr.indexes $dr.dirty)}
   } catch { |err|
     {ok: false, err: ($err.rendered? | default $err.msg)}
   })
@@ -590,16 +613,16 @@ export def closure-hash-try [
   }
   let ctx = $ctx_res.ctx
   let tail = (try {
-    let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $r.root $r.project ($dr.hashes ++ $ctx.hashes ++ $r.invocation) {} $root_trees [] $ctx.indexes $ctx.dirty)
+    let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ $r.invocation) {} $root_trees [] $ctx.indexes $ctx.dirty)
     {ok: true, own: $own}
   } catch { |err|
     {ok: false, err: ($err.rendered? | default $err.msg)}
   })
   if not $tail.ok {
-    let cur_root_idx = ($ctx.indexes | get ([$r.root] | into cell-path))
+    let cur_root_idx = ($ctx.indexes | get $root_cp)
     return {ok: false, err: $tail.err, hash: "", memo: $dr.memo, index: $cur_root_idx, indexes: $ctx.indexes, dirty: $ctx.dirty, trees_by_root: $dr.trees_by_root}
   }
-  let next_idx = ($tail.own.indexes | get ([$r.root] | into cell-path))
+  let next_idx = ($tail.own.indexes | get $root_cp)
   {
     ok: true
     err: ""
@@ -648,15 +671,17 @@ export def closure-hash [
 # only refreshed when the dep runs, so until then it can hold a hash from
 # before an edit.
 export def manifest-fingerprint [r: record, docker: bool = false, all_cmds: bool = false, walk: bool = false, index: record = {}, trees: any = null, indexes: record = {}, trees_by_root: record = {}]: nothing -> record {
-  let ri = (get-root-index $indexes $r.root $index)
+  let root_exp = ($r.root | path expand)
+  let root_cp = ([$root_exp] | into cell-path)
+  let ri = (get-root-index $indexes $root_exp $index)
   # Once per invocation, above the fan-out: every dep below reads this.
   let sr = (ensure-root-scopes $r $docker $all_cmds $walk $trees $trees_by_root)
   if not $sr.ok { error make { msg: $sr.err } }
   let dr = (dep-hashes ($r.deps? | default []) $docker {} $all_cmds $walk {} $ri.indexes $sr.trees_by_root {})
   if not $dr.ok { error make { msg: $dr.err } }
-  let root_trees = (($dr.trees_by_root | get ([$r.root] | into cell-path)).trees)
-  let ctx = (context-hashes ($r.contexts? | default []) $docker $r.root {} $root_trees $dr.indexes $dr.dirty)
-  let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $r.root $r.project ($dr.hashes ++ $ctx.hashes ++ ($r.invocation? | default [])) {} $root_trees [] $ctx.indexes $ctx.dirty)
+  let root_trees = (($dr.trees_by_root | get $root_cp).trees)
+  let ctx = (context-hashes ($r.contexts? | default []) $docker $root_exp {} $root_trees $dr.indexes $dr.dirty)
+  let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ ($r.invocation? | default [])) {} $root_trees [] $ctx.indexes $ctx.dirty)
   flush-indexes $own.dirty
   $own
 }
@@ -694,7 +719,7 @@ def dep-hashes [nodes: list<record>, docker: bool, memo: record, all_cmds: bool 
   mut cur_tbr = $trees_by_root
   mut hashes = []
   for d in $nodes {
-    let cached = if (dep-stamp-trusted? $d $docker $all_cmds $walk) { open $d.stamp | str trim } else { "" }
+    let cached = if (dep-stamp-trusted? $d $docker $all_cmds $walk) { open --raw $d.stamp | str trim } else { "" }
     if not ($cached | is-empty) {
       $hashes ++= [$cached]
     } else {
@@ -741,11 +766,11 @@ export def manifest-project [manifest: string]: nothing -> string {
 
 # The repo root, from a manifest and the project dir it declares.
 export def manifest-root [manifest: string, dir: string]: nothing -> string {
-  0..<(dir-hops $dir) | reduce --fold (manifest-project $manifest) { |_, acc| $acc | path dirname }
+  (0..<(dir-hops $dir) | reduce --fold (manifest-project $manifest) { |_, acc| $acc | path dirname }) | path expand
 }
 
 export def resolve-manifest [manifest: string, cmd: string = "", view: string = "", all_cmds: bool = false]: nothing -> record {
-  let file = (open $manifest)
+  let file = (open --raw $manifest | from json)
   # A synthetic view is a manifest-shaped record inside its parent's
   # `synthetics` map, not a file of its own.
   let m = if ($view | is-empty) { $file } else {
@@ -802,7 +827,7 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
     [{name: $"($file.name)_bayt", dir: $m.dir}]
   } else { [] })
   let dep_nodes = (($m.chainedDeps ++ $_cross ++ $_own_bayt) | each { |d|
-    let base = (if ($d.dir | is-empty) { $root } else { $"($root)/($d.dir)" })
+    let base = (if ($d.dir | is-empty) or $d.dir == "." { $root } else { $"($root)/($d.dir)" })
     let view = ($synthetic_views | where { |v| $d.name | str ends-with $"_($v)" } | get -o 0 | default "")
     let owner = (if ($view | is-empty) { $d.name } else {
       $d.name | str substring ..<(($d.name | str length) - ($view | str length) - 1)
@@ -852,9 +877,12 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
       excludes:   $entry.srcs.exclude
     }
   }
+  let manifest_loc = (($manifest | path dirname | path expand) | path join ($manifest | path basename))
+  let manifest_rel = ($manifest_loc | path relative-to $project)
+  let manifest_path = if $nu.os-info.name == "windows" { $manifest_rel | str replace -a '\' '/' } else { $manifest_rel }
   let invocation = if $all_cmds or ($view | is-not-empty) { [] } else {
     let selected = ($env.BAYT_INVOCATION? | default '{}' | from json)
-    if ($selected.manifest? | default "") == ($manifest | path expand) {
+    if ($selected.manifest? | default "") in [($manifest | path expand) $manifest_loc] {
       [($selected.value | to json --raw | hash sha256)]
     } else { [] }
   }
@@ -869,7 +897,7 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
     # Project-relative, so the spelling a caller used cannot change the hash:
     # the srcs walk finds this same file, and two spellings of it would survive
     # dedup and get hashed twice.
-    paths:    ([($manifest | path expand | str replace $"($project)/" "")] ++ $scope.srcs)
+    paths:    ([$manifest_path] ++ $scope.srcs)
     deps:     $dep_nodes
     contexts: $contexts
     excludes: $scope.excludes
@@ -974,7 +1002,7 @@ export def main [
     } else {
       if not ($merged.stamp_file | path exists) { exit 1 }
       if not (outs-present $merged.outs) { exit 1 }
-      let stored = (open $merged.stamp_file | str trim)
+      let stored = (open --raw $merged.stamp_file | str trim)
       if $fp.hash != $stored { exit 1 }
     }
     return
