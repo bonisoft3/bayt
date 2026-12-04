@@ -145,7 +145,8 @@ COPY --from=dot_ctxs /monorepo /monorepo
 
 FROM __BB__ AS arg_ctxs
 ARG BAYT_DIR=./
-WORKDIR /monorepo/${BAYT_DIR}
+WORKDIR /monorepo
+WORKDIR ./${BAYT_DIR}
 COPY --parents f.txt ./
 ARG SOURCE_DATE_EPOCH
 ARG BAYT_CLAMP=1

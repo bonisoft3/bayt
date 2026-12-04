@@ -204,6 +204,15 @@ _copyParents: {
 	_argDir:     _project.imageDir != _|_
 	_dirArg:     [if _argDir {["ARG BAYT_DIR"]}, []][0]
 	_argWorkdir: "/monorepo/${BAYT_DIR}"
+	// The WORKDIR instructions for a stage: BAYT_DIR relative to /monorepo,
+	// so the image records a clean path whatever the arg holds.
+	_workdirLines: {
+		wd: string
+		out: [
+			if _argDir if wd == _argWorkdir {["WORKDIR /monorepo", "WORKDIR ./${BAYT_DIR}"]},
+			["WORKDIR \(wd)"],
+		][0]
+	}
 	_argPrefix:  "${BAYT_DIR:+${BAYT_DIR}/}"
 
 	// Only targets that declared a dockerfile block.
@@ -1005,7 +1014,7 @@ _copyParents: {
 			[
 				_from,
 				for a in _dirArg {a},
-				"WORKDIR \(_workdir)",
+				for l in (_workdirLines & {wd: _workdir}).out {l},
 				for p in t.dockerfile.preamble {p},
 				for l in _addLines {l},
 				for p in _copyLines {p},
@@ -1147,7 +1156,7 @@ _copyParents: {
 		]), " && ")
 
 		out: strings.Join(list.Concat([
-			["FROM \(lock.images.busybox) AS \(ctxsStage)"], _dirArg, ["WORKDIR \(workdir)"],
+			["FROM \(lock.images.busybox) AS \(ctxsStage)"], _dirArg, (_workdirLines & {wd: workdir}).out,
 			bodyLines,
 			[
 				"ARG SOURCE_DATE_EPOCH",

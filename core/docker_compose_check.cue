@@ -1071,13 +1071,16 @@ _d28: #project & {
 }
 _d28_dc:    (#dockerComposeGen & {project: _d28, depManifests: {}})
 _d28_body:  _d28_dc.dockerfiles.build
-_d28_arg:   strings.Contains(_d28_body, "AS build\nARG BAYT_DIR\nWORKDIR /monorepo/${BAYT_DIR}\n") & true
+// Regression: `WORKDIR /monorepo/${BAYT_DIR}` with an empty BAYT_DIR recorded
+// the working directory "/monorepo/", which Cloud Run hands on as PWD and
+// nushell refuses, so the relative second WORKDIR is what BuildKit cleans.
+_d28_arg:   strings.Contains(_d28_body, "AS build\nARG BAYT_DIR\nWORKDIR /monorepo\nWORKDIR ./${BAYT_DIR}\n") & true
 _d28_dep:   strings.Contains(_d28_body, "COPY --from=d28-setup_srcs --parents /monorepo/${BAYT_DIR:+${BAYT_DIR}/}mise.toml /") & true
 _d28_outs:  strings.Contains(_d28_body, "--parents /monorepo/${BAYT_DIR:+${BAYT_DIR}/}out/d28 /") & true
-_d28_ctxs:  strings.Contains(_d28_body, "AS build_ctxs\nARG BAYT_DIR\nWORKDIR /monorepo/${BAYT_DIR}\n") & true
+_d28_ctxs:  strings.Contains(_d28_body, "AS build_ctxs\nARG BAYT_DIR\nWORKDIR /monorepo\nWORKDIR ./${BAYT_DIR}\n") & true
 _d28_ctxs_stage: strings.Split(strings.Split(_d28_body, "AS build_ctxs\n")[1], "FROM scratch AS build_srcs")[0]
 _d28_copyup: strings.Contains(_d28_ctxs_stage, "{ w=$(pwd); mkdir -p /.bayt-clamp && find \"$w\" -exec getfattr -dh {} + > /.bayt-clamp/x && if [ ! -s /.bayt-clamp/x ]; then cd / && cp -a \"$w\" /.bayt-clamp/w && rm -rf \"$w\" && mv /.bayt-clamp/w \"$w\"; fi && rm -rf /.bayt-clamp; } && find /monorepo/${BAYT_DIR} -exec touch -hd @${SOURCE_DATE_EPOCH:-0} {} +") & true
-_d28_outs_xattr: strings.Contains(_d28_body, "AS build_outs_ctxs\nARG BAYT_DIR\nWORKDIR /monorepo/${BAYT_DIR}\nCOPY --from=d28-build --parents /monorepo/${BAYT_DIR:+${BAYT_DIR}/}out/d28 /\nARG SOURCE_DATE_EPOCH\nARG BAYT_CLAMP=1\nRUN if [ \"${BAYT_CLAMP:-1}\" != 0 ]; then find /monorepo/${BAYT_DIR} -exec touch -hd @${SOURCE_DATE_EPOCH:-0} {} +") & true
+_d28_outs_xattr: strings.Contains(_d28_body, "AS build_outs_ctxs\nARG BAYT_DIR\nWORKDIR /monorepo\nWORKDIR ./${BAYT_DIR}\nCOPY --from=d28-build --parents /monorepo/${BAYT_DIR:+${BAYT_DIR}/}out/d28 /\nARG SOURCE_DATE_EPOCH\nARG BAYT_CLAMP=1\nRUN if [ \"${BAYT_CLAMP:-1}\" != 0 ]; then find /monorepo/${BAYT_DIR} -exec touch -hd @${SOURCE_DATE_EPOCH:-0} {} +") & true
 _d28_clamp: strings.Contains(_d28_body, "&& { d=$(dirname /monorepo/${BAYT_DIR}); while [ \"$d\" != / ]; do touch -hd @${SOURCE_DATE_EPOCH:-0} \"$d\" || exit; d=$(dirname \"$d\"); done; }") & true
 _d28_args:  [for s in ["d28-build", "d28-build_srcs", "d28-build_outs", "d28-build_bayt"] {_d28_dc.compose.files.build.services[s].build.args.BAYT_DIR}] & [for _ in [1, 2, 3, 4] {"${MODE:+apps/d28}"}]
 // A project without one spells its dir.
