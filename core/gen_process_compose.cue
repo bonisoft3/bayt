@@ -257,13 +257,17 @@ import (
 				if _e.windows != _|_ || _e.linux != _|_ || _e.darwin != _|_ {
 					(n): error("\(n): process-compose has no OS selection; the entrypoint cannot carry windows/linux/darwin variants")
 				}
-				for k, _ in _e.after if _procs[k] == _|_ {
+				let _after = {
+					_e.after
+					if _pc.after != _|_ {_pc.after}
+				}
+				for k, _ in _after if _procs[k] == _|_ {
 					(n): error("\(n): waits on \(k), which does not run on the host")
 				}
 
 				// process-compose waits forever for health a process has no probe
 				// to report.
-				for k, c in _e.after if c == "healthy" if _procs[k] != _|_ if _probes[k] == null {
+				for k, c in _after if c == "healthy" if _procs[k] != _|_ if _probes[k] == null {
 					(n): error("\(n): waits for \(k) to be healthy, but \(k) has no readiness probe")
 				}
 				(n): {
@@ -277,7 +281,7 @@ import (
 						environment: [for k in list.SortStrings([for k, _ in _env {k}]) {"\(k)=\(strings.Replace(_env[k], "\\", "\\\\", -1))"}]
 					}
 					let _waits = {
-						for k, c in _e.after {(k): condition: _processCondition[c]}
+						for k, c in _after {(k): condition: _processCondition[c]}
 						if t.taskfile != _|_ {"\(n):build": condition: "process_completed_successfully"}
 						for c in _checker[n] {"bayt:\(c)": condition: "process_completed_successfully"}
 					}

@@ -98,6 +98,7 @@ _publishVar: {
 // `entrypoint.env` per key on the host. The probe and lifecycle fields pass
 // through verbatim.
 #processCompose: {
+	after?: [string]: "started" | "healthy" | "completed"
 	activate?: string
 	env?: [string]: #envValue
 	readiness_probe?: {...}

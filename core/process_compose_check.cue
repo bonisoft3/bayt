@@ -307,6 +307,7 @@ _proc_host_only_project: #project & {
 	name:     "host_only"
 	dir:      "services/host_only"
 	activate: ""
+	targets: worker: entrypoint: do: "worker"
 	targets: launch: healthcheck.http & {
 		expose: http: {port: 8080, env: "PORT", host: 8080}
 		healthcheck: {port: 8080, path: "/health"}
@@ -326,6 +327,7 @@ _proc_host_only_project: #project & {
 			healthcheck: test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/health"]
 		}
 		"process-compose": {
+			after: worker: "started"
 			env: MODE: "host"
 			readiness_probe: exec: command: "curl -sf http://127.0.0.1:8080/health"
 		}
@@ -333,6 +335,7 @@ _proc_host_only_project: #project & {
 }
 _proc_host_only_pc: (#processComposeGen & {project: _proc_host_only_project, depManifests: {}}).file.processes.launch
 _proc_host_only_pc: {
+	depends_on: worker: condition: "process_started"
 	entrypoint:  ["java", "-jar", "app.jar"]
 	environment: ["DB_URL=jdbc:postgresql://127.0.0.1:5432/postgres", "MODE=host", "PORT=${LAUNCH_HTTP_PORT:-8080}"]
 	readiness_probe: {
@@ -345,6 +348,7 @@ _proc_host_only_no_ep: !strings.Contains(_proc_host_only_dc.dockerfiles.launch, 
 _proc_host_only_ex:    strings.Contains(_proc_host_only_dc.dockerfiles.launch, "EXPOSE 8080") & true
 _proc_host_only_svc:   _proc_host_only_dc.compose.files.launch.services."host_only-launch"
 _proc_host_only_svc: {
+	depends_on?: [string]: _|_
 	environment: {
 		DB_URL: "jdbc:postgresql://127.0.0.1:5432/postgres"
 		MODE:   "container"
