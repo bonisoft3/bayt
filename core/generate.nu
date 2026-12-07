@@ -14,8 +14,8 @@
 #   use ./generate.nu
 #   generate [--recursive]
 #
-# bayt.cue MUST expose `project: <#project>`, or sit beside a bayt.json that
-# is the project value.
+# bayt.cue MUST expose `project: <#project>`, declare `_baytProject: "<dir>"`,
+# or sit beside a bayt.json that is the project value.
 #
 # Two-pass evaluation:
 #   Pass 1: cue export ./bayt.cue -e project.targets --out json
@@ -222,17 +222,47 @@ export def scan-ancestors [workspace_root: string, here: string] {
 	$rows
 }
 
-# read-project reads the project a bayt.cue declares, or null for one that
-# declares none. A sibling bayt.json is the project value itself — open it
-# when present. A bayt.cue declaring `_baytJson: true` delegates its project
-# to sibling bayt.json, so a missing bayt.json must fail loudly instead of
-# being skipped as a schema-only file.
-def read-project [path: string]: nothing -> any {
-	let json_path = ($path | path dirname | path join "bayt.json")
+# read-split-project loads a project's pre-resolved JSON when present:
+# `_baytProject: "<rel>"` pointing to a directory containing project.json and
+# targets/<name>.json takes precedence over any sibling bayt.json.
+def read-split-project [path: string]: nothing -> any {
+	let dir = ($path | path dirname)
+	let json_path = ($dir | path join "bayt.json")
+	let lines = (open --raw $path | lines | each {|l| $l | str trim })
+	let split = ($lines | where {|l| $l | str starts-with "_baytProject:" })
+	if ($split | is-not-empty) {
+		let rel = ($split | first | str replace "_baytProject:" "" | str trim | from json)
+		let proj_dir = ($dir | path join $rel)
+		let proj_file = ($proj_dir | path join "project.json")
+		if not ($proj_file | path exists) {
+			error make {msg: $"bayt: ($path) declares _baytProject: \"($rel)\" but ($proj_file) is missing"}
+		}
+		let base = (open --raw $proj_file | from json)
+		let targets_dir = ($proj_dir | path join "targets")
+		if not (($targets_dir | path exists) and (($targets_dir | path type) == "dir")) {
+			error make {msg: $"bayt: ($path) declares _baytProject: \"($rel)\" but ($targets_dir) is missing"}
+		}
+		let targets = (
+			ls $targets_dir
+			| where {|e| $e.type == "file" and ($e.name | str ends-with ".json") }
+			| sort-by name
+			| reduce -f {} {|it, acc| $acc | insert ($it.name | path parse | get stem) (open --raw $it.name | from json) }
+		)
+		return ($base | upsert targets $targets)
+	}
 	if ($json_path | path exists) { return (open --raw $json_path | from json) }
-	if (open --raw $path | lines | any {|l| ($l | str trim) == "_baytJson: true" }) {
+	if ($lines | any {|l| $l == "_baytJson: true" }) {
 		error make {msg: $"bayt: ($path) declares _baytJson: true but sibling ($json_path) is missing"}
 	}
+	null
+}
+
+# read-project reads the project a bayt.cue declares, or null for one that
+# declares none. A sibling bayt.json or `_baytProject` dir is the project value
+# itself — open it when present, failing loudly if a declared stub's JSON is missing.
+def read-project [path: string]: nothing -> any {
+	let pre = (read-split-project $path)
+	if $pre != null { return $pre }
 	let r = (do { run-cue export $path -e '{name: project.name, dir: project.dir, targets: project.targets}' --out json } | complete)
 	if $r.exit_code != 0 {
 		# A bayt.cue with no `project` defines schemas (a stack or a
@@ -561,8 +591,8 @@ def write-bundle [bundle: record, base: string, --depot] {
 # pass1 extracts the project.targets map from a bayt.cue.
 # bayt_cue — path to bayt.cue (relative or absolute).
 export def pass1 [bayt_cue: string] {
-	let json_path = ($bayt_cue | path dirname | path join "bayt.json")
-	if ($json_path | path exists) { return (open --raw $json_path | from json | get targets) }
+	let pre = (read-split-project $bayt_cue)
+	if $pre != null { return ($pre | get targets) }
 	let r = (do { run-cue export $bayt_cue -e project.targets --out json } | complete)
 	if $r.exit_code != 0 {
 		print -e $"bayt: pass-1 failed for ($bayt_cue)"
@@ -591,12 +621,12 @@ def write-render-driver [bayt_cue: string] {
 def pass2 [bayt_cue: string, dep_manifests: record] {
 	write-render-driver $bayt_cue
 	let driver = ($bayt_cue | path dirname | path join ".bayt" "render.cue")
-	# As in scan-projects: a sibling bayt.json is the project value — inject it
+	# As in scan-projects: a sibling bayt.json or _baytProject dir is the project value — inject it
 	# as `project` and render from the driver alone.
-	let json_path = ($bayt_cue | path dirname | path join "bayt.json")
+	let pre = (read-split-project $bayt_cue)
 	let base = {depManifestsIn: $dep_manifests, runtimeIn: ($env.BAYT_RUNTIME_DIR? | default ""), moduleIn: (workspace-module ($bayt_cue | path dirname))}
-	let r = if ($json_path | path exists) {
-		let inject = ($base | insert project (open --raw $json_path | from json) | to json --raw)
+	let r = if $pre != null {
+		let inject = ($base | insert project $pre | to json --raw)
 		(do { $inject | run-cue export - $driver -e _render --out json } | complete)
 	} else {
 		let inject = ($base | to json --raw)

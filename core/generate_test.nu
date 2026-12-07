@@ -48,6 +48,7 @@ def main [] {
 	test_scan_ancestors_skips_siblings_and_stops_at_rooted
 	test_scan_projects_fails_when_pronto_bayt_json_missing
 	test_scan_skips_nested_cue_module
+	test_bayt_project_directory_layout
 	test_repo_of_slices_non_ascii_chars
 	test_to_yaml_quotes_yaml11_booleans_and_dates_outside_block_scalars
 	test_run_schedule_empty_is_noop
@@ -508,6 +509,29 @@ def test_scan_skips_nested_cue_module [] {
 	let rows = (try { scan-projects $dir } catch {|e| rm -rf $dir; error make {msg: $e.msg} })
 	rm -rf $dir
 	assert equal ($rows | get name) ["apps_a"]
+}
+
+def test_bayt_project_directory_layout [] {
+	print "test _baytProject directory layout reassembles project.json + targets/*.json..."
+	let dir = (mktemp -d)
+	mkdir ($dir | path join cue.mod) ($dir | path join apps/split/.pronto/bayt/targets)
+	'module: "example.com/root@v0"' | save ($dir | path join cue.mod module.cue)
+	"package split\n\n_baytProject: \".pronto/bayt\"\n" | save ($dir | path join apps/split bayt.cue)
+	{name: "stale", dir: "apps/split", targets: {legacy: {cmd: {builtin: {do: "echo stale"}}}}} | to json | save ($dir | path join apps/split bayt.json)
+	{name: "split", dir: "apps/split"} | to json | save ($dir | path join apps/split/.pronto/bayt/project.json)
+	{cmd: {builtin: {do: "echo test"}}} | to json | save ($dir | path join apps/split/.pronto/bayt/targets/test.json)
+	let rows = (try { scan-projects $dir } catch {|e| rm -rf $dir; error make {msg: $e.msg} })
+	let targets = (try { pass1 ($dir | path join apps/split bayt.cue) } catch {|e| rm -rf $dir; error make {msg: $e.msg} })
+	rm -rf ($dir | path join apps/split/.pronto/bayt/targets)
+	let missing_targets = (try { scan-projects $dir; false } catch {|e| $e.rendered | str contains "targets" })
+	mkdir ($dir | path join apps/split/.pronto/bayt/targets)
+	rm -rf ($dir | path join apps/split/.pronto/bayt/project.json)
+	let failed = (try { scan-projects $dir; false } catch {|e| $e.rendered | str contains "is missing" })
+	rm -rf $dir
+	assert equal ($rows | get name) ["split"]
+	assert equal ($targets | columns) ["test"]
+	assert $missing_targets "expected scan-projects to fail when _baytProject lacks targets/"
+	assert $failed "expected scan-projects to fail when _baytProject lacks project.json"
 }
 
 # `split chars` yields a char index while `str substring` indexes UTF-8 bytes;
