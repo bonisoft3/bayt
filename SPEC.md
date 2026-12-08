@@ -329,8 +329,10 @@ restores an exact hit's outs. With `--full` (`bayt.cache.full`) it skips the
 command on that hit, which suits a command whose own no-op is expensive, such
 as gradle's daemon start; otherwise it runs the command over the warm outs, and
 it stores the outs after a miss that succeeds. `--similar` restores the closest
-entry as warm state on a miss, on the local backend only; bazel-remote and ORAS
-answer no similarity lookup. A multi-cmd target's cmds each run their own
+entry as warm state on a miss. The local backend scores its stored entries.
+Bazel scores the last successful opt-in entry on the current branch and the
+shared entry for this command, output declaration and platform. ORAS has no
+similarity lookup. A multi-cmd target's cmds each run their own
 `cache run --cmd <c>`, keyed by the cmd's scope and its name, so two cmds
 with no srcs of their own never share an entry. The key is input-only: a toolchain change
 invalidates because `.mise.toml` and `mise.lock` reach every consumer's key

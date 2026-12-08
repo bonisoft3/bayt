@@ -742,13 +742,29 @@ def oras-put [project: string, target: string, key: string, outs_globs: list<str
 # Backend dispatch
 # ============================================================================
 
-# Backend dispatch.
-#
-# project + target are passed for ORAS tag construction and local-FS
-# similarity scoping. Only local-FS persists `e.meta` (metadata.json
-# beside the entry); bazel-remote and ORAS receive the entry record but
-# store nothing from it, which is why only local-FS can answer
-# backend-similar.
+# A branch pointer preserves a branch's last warm build when another branch
+# advances the shared pointer. Writers publish only after the exact AC entry.
+def bazel-pointers [meta: record]: nothing -> list<string> {
+	let branches = (["", $meta.branch] | uniq)
+	$branches | each { |branch|
+		let slot = (["bayt-similar-v1", $meta.scope, $branch] | to json --raw | hash sha256)
+		$"(bazel-url)/ac/($slot)"
+	}
+}
+
+def bazel-similar [current: record]: nothing -> any {
+	let scored = (bazel-pointers $current | par-each { |url|
+		try {
+			let candidate = (http get --headers (bazel-headers) --raw $url | into binary | decode utf-8 | from json)
+			if $candidate.meta.scope != $current.scope or $candidate.key !~ '^[0-9a-f]{64}$' { return null }
+			{entry: $candidate.key, meta: $candidate.meta, score: (similarity-score $current $candidate.meta $candidate.inputs)}
+		} catch { null }
+	} | where score > 0 | uniq-by entry | sort-by score --reverse)
+	if ($scored | is-empty) { return null }
+	let best = ($scored | first)
+	{entry: $best.entry, score: $best.score, candidate_count: ($scored | length), winner_meta: $best.meta}
+}
+
 def backend-get [project: string, target: string, key: string]: nothing -> bool {
 	match (backend) {
 		"bazel" => (bazel-get $key)
@@ -759,7 +775,15 @@ def backend-get [project: string, target: string, key: string]: nothing -> bool 
 
 def backend-put [project: string, target: string, key: string, e: record] {
 	match (backend) {
-		"bazel" => { bazel-put $key $e.outs $e.outs_exclude $e.manifest }
+		"bazel" => {
+			bazel-put $key $e.outs $e.outs_exclude $e.manifest
+			if $e.similar and ($e.outs | is-not-empty) {
+				let candidate = ({key: $key, meta: $e.meta, inputs: $e.inputs} | to json --raw)
+				for url in (bazel-pointers $e.meta) {
+					http put --headers (bazel-headers) --content-type "application/json" $url $candidate | ignore
+				}
+			}
+		}
 		"oras"  => { oras-put  $project $target $key $e.outs $e.outs_exclude $e.manifest }
 		_       => { local-put $key $e }
 	}
@@ -768,7 +792,7 @@ def backend-put [project: string, target: string, key: string, e: record] {
 # Find a "similar enough" cached entry to use as a warm starting
 # state. Backend-specific:
 #   * local-FS: walk all entries, score by weighted similarity
-#   * bazel-remote: pointer-based candidate enumeration (phase 2)
+#   * bazel-remote: last successful entry on this branch and across branches
 #   * ORAS: tag-listing-based enumeration (phase 3)
 # Returns a record { entry, score, candidate_count, winner_meta } on
 # hit, or null on no match. The structured shape supports debug
@@ -776,7 +800,8 @@ def backend-put [project: string, target: string, key: string, e: record] {
 def backend-similar [current: record]: nothing -> any {
 	match (backend) {
 		"local" => (local-similar $current)
-		_ => null   # phase 2/3 will fill in
+		"bazel" => (bazel-similar $current)
+		_ => null
 	}
 }
 
@@ -793,7 +818,8 @@ def backend-restore-from [handle: any]: nothing -> bool {
 				false
 			}
 		}
-		_ => false   # phase 2/3
+		"bazel" => (bazel-get $handle)
+		_ => false
 	}
 }
 
@@ -925,7 +951,8 @@ export def --wrapped "main run" [
 	let outs_exclude = $m_or_err.outs_exclude
 	let project = $m_or_err.project
 	let target  = $m_or_err.target
-	let meta    = (current-meta $project $target)
+	let scope = ([$project, $target, $cmd, $outs, $outs_exclude, $nu.os-info.name, $nu.os-info.arch] | to json --raw | hash sha256)
+	let meta    = (current-meta $project $target | insert scope $scope)
 	let inputs  = $m_or_err.inputs
 
 	# Three lookup phases:
@@ -942,9 +969,10 @@ export def --wrapped "main run" [
 	# Warm-start lookup is opt-in via --similar. Without the flag,
 	# behaviour collapses to "exact-match only" — the safe-but-low-
 	# benefit shape that doesn't risk surprising the user.
-	let warm_result = if $exact_hit or (not $similar) { null } else {
+	let try_similar = ($similar and not $exact_hit and ((backend) != "bazel" or ($outs | is-not-empty)))
+	let warm_result = if $try_similar {
 		try { backend-similar ($meta | insert inputs $inputs) } catch { null }
-	}
+	} else { null }
 	# try: a broken warm entry degrades to a cold miss, same contract
 	# as the exact-hit path.
 	let warm_hit = if $warm_result != null {
@@ -963,7 +991,7 @@ export def --wrapped "main run" [
 		key: $key,
 		mode: $mode,
 		status: $status,
-		similar_attempted: ($similar and not $exact_hit),
+		similar_attempted: $try_similar,
 		warm_candidate_count: (if $warm_result != null { $warm_result.candidate_count } else { 0 }),
 		warm_winner_score: (if $warm_result != null { $warm_result.score } else { 0.0 }),
 		warm_winner: (if $warm_result != null {
@@ -990,7 +1018,7 @@ export def --wrapped "main run" [
 		# this build's output under our key. No try/catch — silent
 		# PUT failure means caching is broken for the user explicitly
 		# opted into backend.
-		backend-put $project $target $key {outs: $outs, outs_exclude: $outs_exclude, manifest: $manifest, meta: $meta, inputs: $inputs}
+		backend-put $project $target $key {outs: $outs, outs_exclude: $outs_exclude, manifest: $manifest, meta: $meta, inputs: $inputs, similar: $similar}
 	}
 	exit 0
 }

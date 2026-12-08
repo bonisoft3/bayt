@@ -18,6 +18,7 @@ def main [] {
 	print "Running cache.nu bazel-remote CAS integration tests...\n"
 
 	test_roundtrip_restores_content
+	test_similar_reruns_over_prior_outputs
 	test_exec_bit_survives_roundtrip
 	test_non_exec_bit_is_restored
 	test_payload_lands_in_cas
@@ -59,8 +60,8 @@ def make-fixture []: nothing -> record {
 	$fix
 }
 
-def run-cache [rc: record, fix: record, cmd: list<string>, --full]: nothing -> record {
-	let flags = (if $full { ["--full"] } else { [] })
+def run-cache [rc: record, fix: record, cmd: list<string>, --full, --similar]: nothing -> record {
+	let flags = ((if $full { ["--full"] } else { [] }) ++ (if $similar { ["--similar"] } else { [] }))
 	let result = with-env { BAYT_CACHE_URL: $rc.url } {
 		do { cd $fix.project; ^nu $cache_nu run --manifest $fix.manifest ...$flags -- ...$cmd } | complete
 	}
@@ -391,6 +392,33 @@ def test_empty_outs_roundtrips [] {
 		assert ($r2.exit == 0) $"second run exit: ($r2.exit) ($r2.stderr)"
 		assert ($r2.stderr | str contains "HIT") $"empty-outs entry should HIT on second run: ($r2.stderr)"
 		print "  ok\n"
+	} catch { |e| stop-remote $rc; error make { msg: $e.msg } }
+	stop-remote $rc
+}
+
+def test_similar_reruns_over_prior_outputs [] {
+	$env.BAYT_CACHE_BRANCH = "feature"
+	let rc = (start-remote)
+	try {
+		let fix = (make-fixture)
+		let cold = (run-cache $rc $fix [sh -c 'mkdir -p out && echo first > out/value'] --full --similar)
+		assert ($cold.exit == 0) $cold.stderr
+		let scope = (["test_proj", "test", "", ["out/**/*"], [], $nu.os-info.name, $nu.os-info.arch] | to json --raw | hash sha256)
+		let shared = (["bayt-similar-v1", $scope, ""] | to json --raw | hash sha256)
+		# An unreadable shared candidate must leave the branch candidate available.
+		http put --content-type "application/json" $"($rc.url)/ac/($shared)" '{}' | ignore
+		"changed" | save -f ($fix.project | path join input.txt)
+		rm -r ($fix.project | path join out)
+		let warm = (run-cache $rc $fix [sh -c 'grep -qx first out/value && echo second > out/value'] --full --similar)
+		assert ($warm.exit == 0 and ($warm.stderr | str contains "WARM full+similar")) $warm.stderr
+		rm -r ($fix.project | path join out)
+		let hit = (run-cache $rc $fix [sh -c 'exit 1'] --full --similar)
+		assert ($hit.exit == 0 and ($hit.stderr | str contains "HIT full+similar")) $hit.stderr
+		assert equal (open --raw ($fix.project | path join out value) | str trim) "second"
+		"third revision" | save -f ($fix.project | path join input.txt)
+		rm -r ($fix.project | path join out)
+		let next = (run-cache $rc $fix [sh -c 'grep -qx second out/value'] --similar)
+		assert ($next.exit == 0 and ($next.stderr | str contains "WARM run+similar")) $next.stderr
 	} catch { |e| stop-remote $rc; error make { msg: $e.msg } }
 	stop-remote $rc
 }
