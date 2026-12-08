@@ -34,6 +34,8 @@ from the target and merged at evaluation. Keyed entries (`defaultGlobs`,
 
 `#dockerfile.#mount` carries `type`, `target`, `scope` (`"target" | "project" | "global"`), and an optional `sharing` (`"locked" | "shared" | "private"`). When omitted, `sharing` follows the `scope` diagonal (`target`/`project` $\to$ `locked`, `global` $\to$ `shared`); flock-safe toolchains (`GOCACHE`, `GOMODCACHE`) set `sharing: "shared"` explicitly even under narrower scopes.
 
+When a target sets `dockerfile.from: null` and `compose.image` without `compose.build`, `srcs`, `env`, `entrypoint`, `expose`, `cmds`, or any Dockerfile directives (`copy`, `preamble`, `epilogue`, `add`, `finalCopy`, `incremental`, `workdir`, `user`, `healthcheck`, `entrypoint`, `cmd`, `expose`, `mounts`, `secrets`, `extra_hosts`), the emitter omits `Dockerfile.<n>`, synthetic `_srcs`/`_outs`/`_bayt` stages, and the compose `build:` block, emitting a pure `image:`-backed compose service so runtime `depends_on` does not create false Bake dependencies.
+
 ## `#cmd` and the three override levels
 
 ```cue
@@ -329,12 +331,16 @@ restores an exact hit's outs. With `--full` (`bayt.cache.full`) it skips the
 command on that hit, which suits a command whose own no-op is expensive, such
 as gradle's daemon start; otherwise it runs the command over the warm outs, and
 it stores the outs after a miss that succeeds. `--similar` restores the closest
-entry as warm state on a miss. The local backend scores its stored entries.
-Bazel scores the last successful opt-in entry on the current branch and the
-shared entry for this command, output declaration and platform. ORAS has no
-similarity lookup. A multi-cmd target's cmds each run their own
-`cache run --cmd <c>`, keyed by the cmd's scope and its name, so two cmds
-with no srcs of their own never share an entry. The key is input-only: a toolchain change
+entry as warm state on a miss. The local backend scores its stored entries;
+bazel-remote scores the last successful opt-in entry on the current branch and
+the shared entry for this command, output declaration, and platform; ORAS
+answers no similarity lookup. In a multi-cmd target, non-final cmds restore
+upstream `state.cache: true` deps and run without reading or storing cache
+entries; the final cmd reads and stores the target-wide payload under the
+full target input closure (union of each cmd's independently filtered inputs),
+and the target wrapper invokes `bayt cache publish` before stamping so
+incremental reruns that skip an unchanged final cmd still publish under the new
+target key. The key is input-only: a toolchain change
 invalidates because `.mise.toml` and `mise.lock` reach every consumer's key
 through the workspace-root setup target's outs; a `path:` tool a mise file
 among the inputs names has no lock entry, so its tree is its version, hashed
@@ -367,6 +373,19 @@ The check walks the key from manifests, trusting only the stamp of a dep with
 no manifest on disk. `task --force` bypasses `status:`, not `if:`; to force a
 run, delete the stamp and outs, or set `BAYT_CACHE_ENABLED=false` with no
 stamp.
+
+**`state.cache` and `cache.remote`.** `#target.state` carries `globs`,
+`exclude`, and `cache` (default `false`). When `state.cache` is `true` (e.g. a
+mounted tool cache overlay), `cache.nu` includes `state.globs` (minus
+`state.exclude`) in CAS payloads alongside `outs`, while `:outs` views and OCI
+layers still omit `state`, and `fingerprint.nu` / `prepare-deps` do not treat
+absent mounted state as stale. Downstream `FROM`-chained targets (such as
+`integrate`) materialize missing `state.cache: true` upstream `chainedDeps` via
+`.task/bayt/<dep>.hash` on `bayt cache run` (when remote mode allows) or
+explicitly via `bayt cache restore-deps --manifest <m>`. `#target.cache.remote`
+(`"readwrite"` default, `"deps-only"`, or `"none"`) controls remote backend
+access per target and can be overridden at runtime with `BAYT_CACHE_REMOTE`
+(`sayt.integrate` defaults to `"none"`).
 
 **BuildKit and the tool's own cache.** `COPY --link` keeps one target's srcs
 from invalidating another's layers, cache mounts keep tool caches (`~/.gradle`,

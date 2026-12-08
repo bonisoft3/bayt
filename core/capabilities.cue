@@ -96,6 +96,13 @@ incremental: {
 //
 //   targets: "build": bayt.cache.full & bayt.cache.similar & { ... }
 cache: {
-	full:    {cache: full: true}
-	similar: {cache: similar: true}
+	full:        {cache: full: true}
+	similar:     {cache: similar: true}
+	restoreDeps: {cache: remote: "deps-only"}
+	noRemote:    {cache: remote: "none"}
+	// defaultNone — sets a target's default remote cache policy to "none"
+	// inside package bayt (so cross-package callers like stacks/sayt
+	// constrain bayt's hidden _remoteDefault while staying overridable by
+	// restoreDeps / noRemote or an explicit `cache: remote: ...`).
+	defaultNone: {cache: _remoteDefault: "none"}
 }

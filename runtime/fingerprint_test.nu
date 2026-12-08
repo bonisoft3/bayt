@@ -29,6 +29,7 @@ def main [] {
 	test_an_unemitted_srcs_view_contributes_nothing
 	test_an_unemitted_other_view_is_an_error
 	test_outs_view_chains_through_producer_and_cmd_srcs
+	test_multicmd_preserves_per_cmd_excludes
 	test_a_dep_stamp_never_narrows_the_image_scope
 	test_hash_stable_across_runs
 	test_hash_changes_with_content
@@ -75,6 +76,7 @@ def main [] {
 
 	# state: in-place products gate presence like outs
 	test_state_absence_fails_check
+	test_cached_state_absence_passes_check
 
 	# bracket-class globs (the optional-file idiom: `[m]ise.toml`)
 	test_bracket_glob_hashes_matching_file
@@ -788,6 +790,27 @@ def test_state_absence_fails_check [] {
 	print "  ok\n"
 }
 
+# state.cache: true represents a mounted build-cache overlay (unmounted when
+# container RUN ends). Its absence must NOT fail the stamp check.
+def test_cached_state_absence_passes_check [] {
+	print "test state.cache: true absence passes the stamp check..."
+	let tmp = (make-tmp)
+	"src\n" | save -f ($tmp | path join "src.txt")
+	{
+		name: "build", dir: "",
+		srcs: {globs: ["src.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: [".gobuildcache/[0-9a-f][0-9a-f]/*"], exclude: [], cache: true},
+		chainedDeps: [], cmds: [],
+	} | to json | save -f ($tmp | path join "m.json")
+	let stamp = ($tmp | path join "s.hash")
+	run-fp $tmp ["--manifest" "m.json" "--stamp-file" $stamp "--update-stamp"]
+	let r = (run-fp $tmp ["--manifest" "m.json" "--stamp-file" $stamp])
+	rm -rf $tmp
+	assert ($r.exit == 0) $"state.cache: true check must pass when mounted cache is absent: ($r.stderr)"
+	print "  ok\n"
+}
+
 def test_git_mode_succeeds [] {
 	print "test git-mode (ls-files + hash-object) succeeds..."
 	let tmp = (make-tmp)
@@ -1113,6 +1136,34 @@ def test_stamped_transitive_dep_is_not_walked [] {
 	rm -rf $tmp
 	assert equal $with_stamp.exit 0 $"stamped C should not be walked: ($with_stamp.stderr)"
 	assert equal $with_stamp.stdout $baseline.stdout
+	print "  ok\n"
+}
+
+def test_multicmd_preserves_per_cmd_excludes [] {
+	print "test multi-cmd target fingerprint preserves files excluded by only one cmd..."
+	let tmp = (make-tmp)
+	mkdir ($tmp | path join ".bayt")
+	"prep-v1\n" | save -f ($tmp | path join "prep.txt")
+	"shared-v1\n" | save -f ($tmp | path join "shared.txt")
+	{
+		name: "build", dir: ".",
+		srcs: {globs: ["prep.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: []},
+		chainedDeps: [],
+		cmds: [
+			{name: "prep", do: "prep", srcs: {globs: ["prep.txt", "shared.txt"], exclude: ["shared.txt"]}}
+			{name: "compile", do: "compile", srcs: {globs: ["shared.txt"], exclude: []}}
+		]
+	} | to json | save -f ($tmp | path join ".bayt" "bayt.build.json")
+
+	let h1 = (run-fp $tmp ["-q" "--manifest" ".bayt/bayt.build.json"])
+	assert equal $h1.exit 0 $h1.stderr
+	"shared-v2\n" | save -f ($tmp | path join "shared.txt")
+	let h2 = (run-fp $tmp ["-q" "--manifest" ".bayt/bayt.build.json"])
+	rm -rf $tmp
+	assert equal $h2.exit 0 $h2.stderr
+	assert ($h1.stdout != $h2.stdout) "target-wide fingerprint must observe file excluded by prep but read by compile"
 	print "  ok\n"
 }
 

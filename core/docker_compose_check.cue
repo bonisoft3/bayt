@@ -1191,3 +1191,168 @@ _d33_proj_shared: (_mount & {m: {type: "cache", target: "/c", scope: "project", 
 	"--mount=type=cache,target=/c,id=p:/c,sharing=shared"
 _d33_global_locked: (_mount & {m: {type: "cache", target: "/c", scope: "global", sharing: "locked", required: false}, project: "p", name: "t"}).out &
 	"--mount=type=cache,target=/c,id=/c,sharing=locked"
+
+// --- D34: build-less compose-image target (`dockerfile.from == null` with no
+// body/cmds + `compose.image` set) omits Dockerfile.<n>, build:, synthetics,
+// pull_policy=build, additional_contexts, and depot-build Bake refs while
+// keeping `image:` and runtime depends_on.
+_d34: #project & {
+	name: "d34"
+	dir:  "d34"
+	bake: images: pull: true
+	targets: {
+		"db": {
+			dockerfile: from: null
+			compose: {up: true, image: "postgres:18"}
+		}
+		"app": {
+			cmd: "builtin": do: "true"
+			dockerfile: busybox
+			compose: {
+				up: true
+				depends_on: "d34-db": condition: "service_started"
+			}
+		}
+		"integrate": {
+			cmd: "builtin": do: "true"
+			dockerfile: busybox
+			compose: {
+				up: true
+				depends_on: "d34-db": condition: "service_started"
+			}
+		}
+	}
+}
+_d34_dc:       (#dockerComposeGen & {project: _d34, depManifests: {}})
+_d34_bake:     (#bakeGen & {project: _d34, depManifests: {}})
+_d34_no_df:    _d34_dc.dockerfiles & {["db"]: _|_}
+_d34_no_bayt:  _d34_dc.compose.files.db.services & {["d34-db_bayt"]: _|_}
+_d34_no_build: _d34_dc.compose.files.db.services."d34-db" & {[!~"^(image|scale)$"]: _|_}
+_d34_db_img:   _d34_dc.compose.files.db.services."d34-db".image & "postgres:18"
+_d34_app_dep:  _d34_dc.compose.files.app.services."d34-app".depends_on."d34-db".condition & "service_started"
+_d34_app_ctx:  _d34_dc.compose.files.app.services."d34-app".build & {additional_contexts?: {["d34-db"]: _|_}}
+_d34_closure:  _d34_dc.compose.files."db.closure".services.bayt.extends.service & "d34-db"
+_d34_bake_svc: _d34_bake._svc & {["db"]: _|_}
+_d34_bake_rt:  list.Contains(_d34_bake._rtGroupNames, "d34-db") & false
+
+// _d35: scratch target with Dockerfile directives (entrypoint, cmd, env, srcs,
+// workdir, user, healthcheck, expose, or compose.build) stays buildable, and
+// runtime Bake/Compose walks traverse through buildless intermediaries without
+// emitting buildless services in _rtGroupNames or Bake _emit.
+_d35: #project & {
+	name: "d35"
+	dir:  "d35"
+	targets: {
+		"api": {
+			cmd: "builtin": do: "true"
+			dockerfile: busybox
+			compose: up: true
+		}
+		"proxy": {
+			dockerfile: from: null
+			compose: {
+				up:    true
+				image: "nginx:1.27"
+				depends_on: "d35-api": condition: "service_started"
+			}
+			bake: image: "example.com/proxy"
+		}
+		"scratch_ep": {
+			dockerfile: {
+				from:       null
+				entrypoint: ["/bin/app"]
+				workdir:    "/app"
+			}
+			env: FOO: "bar"
+			srcs: globs: ["bin/app"]
+			compose: {
+				up:    true
+				image: "example.com/scratch-ep"
+			}
+			bake: image: "example.com/scratch-ep"
+		}
+		"integrate": {
+			dockerfile: from: null
+			compose: {
+				up:    true
+				image: "busybox:1.36"
+				depends_on: "d35-proxy": condition: "service_started"
+			}
+		}
+	}
+}
+_d35_dc:            (#dockerComposeGen & {project: _d35, depManifests: {}})
+_d35_bake:          (#bakeGen & {project: _d35, depManifests: {}})
+_d35_scratch_df:    _d35_dc.dockerfiles.scratch_ep
+_d35_scratch_bld:   _d35_dc.compose.files.scratch_ep.services."d35-scratch_ep".build.target & "scratch_ep"
+_d35_proxy_no_df:   _d35_dc.dockerfiles & {["proxy"]: _|_}
+_d35_bake_emit_yes: _d35_bake._emit.scratch_ep.bake.image & "example.com/scratch-ep"
+_d35_bake_emit_no:  _d35_bake._emit & {["proxy"]: _|_}
+_d35_bake_rt_api:   list.Contains(_d35_bake._rtGroupNames, "d35-api") & true
+_d35_bake_rt_no_p:  list.Contains(_d35_bake._rtGroupNames, "d35-proxy") & false
+_d35_bake_rt_no_i:  list.Contains(_d35_bake._rtGroupNames, "d35-integrate") & false
+
+// Build-through-buildless in compose additional_contexts: app -> proxy (buildless) -> api (buildable).
+_d36: #project & {
+	name: "d36"
+	dir:  "d36"
+	targets: {
+		"api": {
+			cmd: "builtin": do: "true"
+			dockerfile: busybox
+			compose: up: true
+		}
+		"proxy": {
+			dockerfile: from: null
+			compose: {
+				up:    true
+				image: "nginx:1.27"
+				depends_on: "d36-api": condition: "service_started"
+			}
+		}
+		"integrate": {
+			cmd: "builtin": do: "true"
+			dockerfile: busybox
+			compose: {
+				up: true
+				depends_on: "d36-proxy": condition: "service_started"
+			}
+		}
+	}
+}
+_d36_dc:         (#dockerComposeGen & {project: _d36, depManifests: {}})
+_d36_bake:       (#bakeGen & {project: _d36, depManifests: {}})
+_d36_int_ctx:    _d36_dc.compose.files.integrate.services."d36-integrate".build.additional_contexts."d36-api" & "service:d36-api"
+_d36_int_no_p:   _d36_dc.compose.files.integrate.services."d36-integrate".build & {additional_contexts?: {["d36-proxy"]: _|_}}
+_d36_bake_rt_ap: list.Contains(_d36_bake._rtGroupNames, "d36-api") & true
+_d36_bake_rt_in: list.Contains(_d36_bake._rtGroupNames, "d36-integrate") & true
+_d36_bake_rt_np: list.Contains(_d36_bake._rtGroupNames, "d36-proxy") & false
+
+// Build refs (dockerfile.from.ref and dockerfile.copy[].from.ref) pointing at a
+// buildless service resolve additional_contexts to `docker-image://<image>`.
+_d37: #project & {
+	name: "d37"
+	dir:  "d37"
+	targets: {
+		"db": {
+			dockerfile: from: null
+			compose: {up: true, image: "postgres:18"}
+		}
+		"ext": {
+			cmd: "builtin": do: "true"
+			dockerfile: from: ref: ":db"
+			compose: up: true
+		}
+		"app": {
+			cmd: "builtin": do: "true"
+			dockerfile: {
+				busybox
+				copy: [{from: {ref: ":db"}, srcs: ["/usr/bin/psql"], dst: "/usr/local/bin/"}]
+			}
+			compose: up: true
+		}
+	}
+}
+_d37_dc:       (#dockerComposeGen & {project: _d37, depManifests: {}})
+_d37_ext_ctx:  _d37_dc.compose.files.ext.services."d37-ext".build.additional_contexts."d37-db" & "docker-image://postgres:18"
+_d37_app_ctx:  _d37_dc.compose.files.app.services."d37-app".build.additional_contexts."d37-db" & "docker-image://postgres:18"

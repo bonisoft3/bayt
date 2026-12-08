@@ -641,6 +641,27 @@ def pass2 [bayt_cue: string, dep_manifests: record] {
 	$r.stdout | from json
 }
 
+# cross-runtime-dep-strings — cross-project service refs in `compose.depends_on`
+# resolved via the project index (`<proj>-<target>` -> `<proj>:<target>`,
+# longest matching project prefix wins). Self-project and unknown overlay
+# service names are excluded.
+export def cross-runtime-dep-strings [targets: record, index: record, self_dir: string = ""]: nothing -> list<string> {
+	let projects = ($index | columns | where { |p|
+		let v = ($index | get $p)
+		(($v | describe) == "string") and ($v != $self_dir)
+	} | sort-by --reverse { |p| $p | str length })
+	let dep_keys = ($targets | values | where { |t| $t != null } | each { |t|
+		$t.compose?.depends_on? | default {} | columns
+	} | flatten | uniq)
+	$dep_keys | each { |k|
+		let owner = ($projects | where { |p| $k | str starts-with $"($p)-" } | get -o 0)
+		if $owner == null { null } else {
+			let target = ($k | str substring (($owner | str length) + 1)..)
+			if ($target | is-empty) { null } else { $"($owner):($target)" }
+		}
+	} | compact | uniq
+}
+
 # cross-dep-strings — unique cross-project refs from a targets record: deps,
 # dockerfile.from.ref, and dockerfile.copy[].from.ref (+ defaultCopy). Feeds
 # manifest loading and cycle detection; same-project (":"-prefixed) refs drop.
@@ -857,8 +878,17 @@ export def topo-schedule [roots: list<string>, scan: table, index: record] {
 		# Cross-project deps and cross-project `from` refs share one
 		# vocabulary ("<project>:<target>") and one resolution path
 		# (project_index → dir), so the cycle detector covers both.
+		# Cross-project runtime `compose.depends_on` edges targeting known
+		# bayt targets also order generation so buildless manifests exist first.
 		let cdeps = (cross-dep-strings $row.targets)
-		let dep_dirs = ($cdeps | each { |dep| dep-to-dir $dep $index } | uniq)
+		let rdeps = (cross-runtime-dep-strings $row.targets $index $current | where { |ref|
+			let parts = ($ref | split row ":")
+			let dep_dir = (dep-to-dir $ref $index)
+			let target_name = ($parts | get 1)
+			let dep_row = ($scan | where dir_rel == $dep_dir | get -o 0)
+			($dep_row != null) and (($dep_row.targets | get -o $target_name) != null)
+		})
+		let dep_dirs = ($cdeps | append $rdeps | each { |dep| dep-to-dir $dep $index } | uniq)
 		$edges = ($edges | append {dir: $current, deps: $dep_dirs})
 		# Push deps in reverse order so the first dep is processed first.
 		for d in ($dep_dirs | reverse) {
@@ -878,12 +908,26 @@ export def topo-schedule [roots: list<string>, scan: table, index: record] {
 # two-segment cross-project dep so transitive `:srcs` walking lands the
 # upstream source closures without consumers enumerating them. Missing
 # `:srcs` manifests (upstream target had no srcs) silently skip.
-def regen-project [bayt_cue: string, dir_rel: string, index: record, workspace_root: string, targets?: any, --depot] {
+export def regen-project [bayt_cue: string, dir_rel: string, index: record, workspace_root: string, targets?: any, --depot] {
 	let targets = if $targets == null { pass1 $bayt_cue } else { $targets }
 	let cdeps = (cross-dep-strings $targets)
+	let rdeps = (cross-runtime-dep-strings $targets $index $dir_rel)
 	let auto_srcs = (srcs-variants $cdeps)
-	let all_deps = ($cdeps | append $auto_srcs | uniq)
-	let dep_manifests = (load-dep-manifests $all_deps $index $workspace_root $auto_srcs)
+	let optional_deps = ($auto_srcs | append $rdeps | uniq)
+	let all_deps = ($cdeps | append $optional_deps | uniq)
+	mut dep_manifests = (load-dep-manifests $all_deps $index $workspace_root $optional_deps)
+	mut attempted = $all_deps
+	loop {
+		let cur_attempted = $attempted
+		let hop_refs = ($dep_manifests | values | where { |m| ($m.buildless? | default false) } | each { |m|
+			let deps_map = ($m.compose?.depends_on? | default {})
+			cross-runtime-dep-strings {_h: {compose: {depends_on: $deps_map}}} $index $dir_rel
+		} | flatten | uniq | where { |r| not ($r in $cur_attempted) })
+		if ($hop_refs | is-empty) { break }
+		$attempted = ($attempted | append $hop_refs | uniq)
+		let extra = (load-dep-manifests $hop_refs $index $workspace_root $hop_refs)
+		$dep_manifests = ($dep_manifests | merge $extra)
+	}
 	let bundle = (pass2 $bayt_cue $dep_manifests)
 	write-bundle $bundle $dir_rel --depot=$depot
 }

@@ -53,6 +53,24 @@ def main [] {
 	test_no_similar_flag_no_warm_restore
 	test_debug_log_records_decisions
 	test_similarity_picks_closest_among_candidates
+	test_state_cache_stores_and_restores_with_exclude
+	test_check_ignores_missing_cached_dep_state
+	test_restore_dep_states_on_run_and_cli
+	test_multicmd_stores_target_payload_on_final_cmd_only
+	test_multicmd_full_runs_nonfinal_when_final_changes
+	test_restore_dep_states_filters_state_only_and_multicmd_stamp
+	test_restore_dep_states_tracks_snapshot_keys_and_excludes
+	test_restore_dep_states_relative_cache_dir
+	test_local_backend_keeps_caching_under_remote_policies
+	test_restore_dep_states_propagates_metadata_errors
+	test_remote_mode_policies_and_validation
+	test_multicmd_per_cmd_exclude_invalidates_final_cache_key
+	test_brace_globs_store_and_restore_state
+	test_multicmd_publish_skips_when_final_up_to_date
+	test_oras_partial_restore_rolls_back
+	test_multicmd_overlay_token_refreshes_when_first_skipped
+	test_oras_overlapping_state_globs_restore_cleanly
+	test_publish_quarantines_corrupt_local_entry
 	test_cache_dir_with_wax_metacharacters_restores_status_and_gc
 	test_outs_exclude_shallower_than_glob_prefix_and_literal_out
 	test_readonly_outs_restore_and_corrupt_warm_entry_reports_miss
@@ -1107,6 +1125,1031 @@ def test_failed_cmd_does_not_pollute_cache [] {
 		| where { |p| ($p | path type) == "dir" and not ($p | str contains "_tmp") }
 	)
 	assert (($entries | is-empty)) "no entry should be published for a failed cmd"
+	print "  ok\n"
+}
+
+# Gap 1: state.cache: true stores state.globs (honoring state.exclude separately
+# from outs.exclude) and restores them on hit without polluting outs.
+def test_state_cache_stores_and_restores_with_exclude [] {
+	print "test state.cache: true stores and restores state honoring state.exclude..."
+	let fix = (make-fixture)
+	{
+		name: "build"
+		project: "test_proj"
+		dir: ""
+		srcs: {globs: ["input.txt"], exclude: []}
+		outs: {globs: ["bin/app"], exclude: []}
+		state: {globs: [".gobuildcache/**/*"], exclude: [".gobuildcache/.shared/**"], cache: true}
+		chainedDeps: []
+		cmds: []
+	} | to json | save -f $fix.manifest
+
+	let r1 = (run-cache $fix [sh -c "mkdir -p bin .gobuildcache/ab .gobuildcache/.shared && echo bin > bin/app && echo active > .gobuildcache/ab/entry && echo pool > .gobuildcache/.shared/dead"])
+	assert ($r1.exit == 0) $"initial run failed: ($r1.exit)"
+
+	let entries = (glob (cache-pat $fix.cache "*/*") | where { |p| ($p | path type) == "dir" and not ($p | str contains "_tmp") })
+	assert (($entries | length) == 1) "expected one entry"
+	let stored = (open (($entries | first) | path join "outs.manifest.json") | get path)
+	assert ("bin/app" in $stored) $"outs should be stored: ($stored)"
+	assert (".gobuildcache/ab/entry" in $stored) $"cached state should be stored: ($stored)"
+	assert (not (".gobuildcache/.shared/dead" in $stored)) $"excluded .shared must not be stored: ($stored)"
+
+	rm -rf ($fix.project | path join "bin") ($fix.project | path join ".gobuildcache")
+	let r2 = (run-cache $fix [sh -c "test -f bin/app && test -f .gobuildcache/ab/entry && echo BOTH_RESTORED"] --full)
+	assert ($r2.exit == 0) $"full restore failed: ($r2.exit)"
+	assert (not ($r2.stdout | str contains "BOTH_RESTORED")) "--full skips cmd after restoring"
+	assert (($fix.project | path join "bin" "app") | path exists)
+	assert (($fix.project | path join ".gobuildcache" "ab" "entry") | path exists)
+	assert (not (($fix.project | path join ".gobuildcache" ".shared" "dead") | path exists))
+	print "  ok\n"
+}
+
+# prepare-deps must NOT drop stamps for a dep whose state has cache: true
+# when that mounted state is absent on disk.
+def test_check_ignores_missing_cached_dep_state [] {
+	print "test check ignores missing state for state.cache: true dep..."
+	let fix = (make-fixture)
+	mkdir ($fix.project | path join ".bayt") ($fix.project | path join ".task" "bayt")
+	{
+		name: "build"
+		project: "test_proj"
+		dir: ""
+		srcs: {globs: ["input.txt"], exclude: []}
+		outs: {globs: ["bin/app"], exclude: []}
+		state: {globs: [".gobuildcache/**/*"], exclude: [], cache: true}
+		chainedDeps: []
+		cmds: []
+	} | to json | save -f ($fix.project | path join ".bayt" "bayt.build.json")
+	{
+		name: "test"
+		project: "test_proj"
+		dir: ""
+		srcs: {globs: ["input.txt"], exclude: []}
+		outs: {globs: ["output.txt"], exclude: []}
+		state: {globs: []}
+		chainedDeps: [{name: "build", project: "test_proj", dir: ""}]
+		cmds: []
+	} | to json | save -f $fix.manifest
+
+	mkdir ($fix.project | path join "bin")
+	"app\n" | save -f ($fix.project | path join "bin" "app")
+	let build_fp = (do { cd $fix.project; ^nu $fingerprint_nu --manifest ".bayt/bayt.build.json" --stamp-file ".task/bayt/build.hash" --update-stamp } | complete)
+	assert ($build_fp.exit_code == 0) $build_fp.stderr
+	run-cache $fix [sh -c "echo out > output.txt"] --full
+	rm ($fix.project | path join "output.txt")
+
+	let r = (do { cd $fix.project; with-env { BAYT_CACHE_DIR: $fix.cache } { ^nu $cache_nu check --manifest $fix.manifest --stamp-file ".task/bayt/test.hash" } } | complete)
+	assert ($r.exit_code == 0) $"check failed: ($r.stderr)"
+	assert (($fix.project | path join ".task" "bayt" "build.hash") | path exists) "state.cache: true dep stamp must NOT be dropped"
+	print "  ok\n"
+}
+
+# Gap 2: restore-dep-states restores missing state.cache: true dep state via
+# .task/bayt/<dep>.hash during both `cache run` and `cache restore-deps`.
+def test_restore_dep_states_on_run_and_cli [] {
+	print "test restore-dep-states restores upstream state on run and restore-deps..."
+	let fix = (make-fixture)
+	mkdir ($fix.project | path join ".bayt") ($fix.project | path join ".task" "bayt")
+	let build_manifest = ($fix.project | path join ".bayt" "bayt.build.json")
+	{
+		name: "build"
+		project: "test_proj"
+		dir: ""
+		srcs: {globs: ["input.txt"], exclude: []}
+		outs: {globs: ["bin/app"], exclude: []}
+		state: {globs: [".gobuildcache/ab/*"], exclude: [], cache: true}
+		chainedDeps: []
+		cmds: []
+	} | to json | save -f $build_manifest
+	{
+		name: "integrate"
+		project: "test_proj"
+		dir: ""
+		srcs: {globs: ["input.txt"], exclude: []}
+		outs: {globs: [], exclude: []}
+		state: {globs: []}
+		chainedDeps: [{name: "build", project: "test_proj", dir: ""}]
+		cmds: []
+		cache: {full: false, similar: false, remote: "deps-only"}
+	} | to json | save -f $fix.manifest
+
+	# Build stores bin/app + .gobuildcache/ab/obj in cache and stamps build.hash.
+	let b = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu run --manifest $build_manifest -- sh -c "mkdir -p bin .gobuildcache/ab && echo app > bin/app && echo cached_obj > .gobuildcache/ab/obj" } | complete
+	})
+	assert ($b.exit_code == 0) $b.stderr
+	let st = (do { cd $fix.project; ^nu $fingerprint_nu --manifest ".bayt/bayt.build.json" --stamp-file ".task/bayt/build.hash" --update-stamp } | complete)
+	assert ($st.exit_code == 0) $st.stderr
+
+	# Simulate FROM :build container runtime: BuildKit mount is gone (.gobuildcache missing),
+	# while build.hash + .bayt/bayt.build.json are on disk.
+	rm -rf ($fix.project | path join ".gobuildcache")
+	let r = (run-cache $fix [sh -c "test -f .gobuildcache/ab/obj && cat .gobuildcache/ab/obj"])
+	assert ($r.exit == 0) $"integrate run failed: ($r.exit)"
+	assert ($r.stdout | str contains "cached_obj") "integrate should see restored build state before running"
+	# On local FS, deps-only preserves local target caching (2 entries); remote
+	# deps-only skips integrate's remote GET/PUT (covered in test_remote_mode_policies_and_validation).
+	let entries = (glob (cache-pat $fix.cache "*/*") | where { |p| ($p | path type) == "dir" and not ($p | str contains "_tmp") })
+	assert (($entries | length) == 2) $"expected local FS to keep integrate target caching under deps-only, got: ($entries)"
+
+	# Also verify standalone `cache.nu restore-deps --manifest ...`.
+	rm -rf ($fix.project | path join ".gobuildcache")
+	let cli = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu restore-deps --manifest $fix.manifest } | complete
+	})
+	assert ($cli.exit_code == 0) $cli.stderr
+	assert (($fix.project | path join ".gobuildcache" "ab" "obj") | path exists) "restore-deps CLI should restore state"
+	print "  ok\n"
+}
+
+# Gap 4: multi-cmd target only stores target-level outs/state on the final cmd.
+def test_multicmd_stores_target_payload_on_final_cmd_only [] {
+	print "test multi-cmd stores target outs/state only on final cmd..."
+	let fix = (make-fixture)
+	{
+		name: "test"
+		project: "test_proj"
+		dir: ""
+		srcs: {globs: ["input.txt"], exclude: []}
+		outs: {globs: ["out/final.txt"], exclude: []}
+		state: {globs: [".gobuildcache/ab/*"], exclude: [], cache: true}
+		chainedDeps: []
+		cmds: [
+			{name: "step1", do: "echo step1", srcs: {globs: [], exclude: []}}
+			{name: "step2", do: "echo step2", srcs: {globs: [], exclude: []}}
+		]
+	} | to json | save -f $fix.manifest
+
+	let s1 = (run-cache $fix [sh -c "mkdir -p out .gobuildcache/ab && echo premature > out/final.txt && echo s > .gobuildcache/ab/entry"] --cmd-name step1)
+	assert ($s1.exit == 0)
+	let entries1 = (glob (cache-pat $fix.cache "*/*") | where { |p| ($p | path type) == "dir" and not ($p | str contains "_tmp") })
+	assert (($entries1 | is-empty)) $"non-final cmd must not store cache entries: ($entries1)"
+
+	let s2 = (run-cache $fix [sh -c "echo final > out/final.txt"] --cmd-name step2)
+	assert ($s2.exit == 0)
+	let entries2 = (glob (cache-pat $fix.cache "*/*") | where { |p| ($p | path type) == "dir" and not ($p | str contains "_tmp") })
+	assert (($entries2 | length) == 1)
+	let all_paths = ($entries2 | each { |e| open ($e | path join "outs.manifest.json") | get path } | flatten)
+	assert ("out/final.txt" in $all_paths)
+	assert (".gobuildcache/ab/entry" in $all_paths)
+	print "  ok\n"
+}
+
+# Multi-cmd --full: on a clean checkout when step2 inputs change while step1
+# inputs stay identical, step1 must NOT skip via an empty hit and must still
+# generate the intermediate file that step2 consumes.
+def test_multicmd_full_runs_nonfinal_when_final_changes [] {
+	print "test multi-cmd --full runs non-final cmd on clean checkout when final inputs change..."
+	let fix = (make-fixture)
+	"v1\n" | save -f ($fix.project | path join "step2.txt")
+	{
+		name: "build"
+		project: "test_proj"
+		dir: ""
+		srcs: {globs: ["input.txt"], exclude: []}
+		outs: {globs: ["out/final.txt"], exclude: []}
+		state: {globs: []}
+		chainedDeps: []
+		cmds: [
+			{name: "prep", do: "prep", srcs: {globs: [], exclude: []}}
+			{name: "compile", do: "compile", srcs: {globs: ["step2.txt"], exclude: []}}
+		]
+	} | to json | save -f $fix.manifest
+
+	let p1 = (run-cache $fix [sh -c "mkdir -p out && echo inter_v1 > out/inter.txt"] --full --cmd-name prep)
+	assert ($p1.exit == 0)
+	let c1 = (run-cache $fix [sh -c "cat out/inter.txt > out/final.txt"] --full --cmd-name compile)
+	assert ($c1.exit == 0)
+
+	# Clean checkout + only final cmd's input changed -> prep must still run so compile sees out/inter.txt.
+	rm -rf ($fix.project | path join "out")
+	"v2\n" | save -f ($fix.project | path join "step2.txt")
+	let p2 = (run-cache $fix [sh -c "mkdir -p out && echo inter_v2 > out/inter.txt"] --full --cmd-name prep)
+	assert ($p2.exit == 0)
+	assert (($fix.project | path join "out" "inter.txt") | path exists) "non-final cmd must run and produce intermediate output"
+	let c2 = (run-cache $fix [sh -c "test -f out/inter.txt && cp out/inter.txt out/final.txt"] --full --cmd-name compile)
+	assert ($c2.exit == 0)
+	assert ((open ($fix.project | path join "out" "final.txt") | str trim) == "inter_v2")
+	print "  ok\n"
+}
+
+# restore-dep-states restores ONLY declared state (honoring state.exclude)
+# and uses <dep>.<last_cmd>.hash when the dep is multi-cmd, without clobbering
+# downstream-modified outs like bin/app.
+def test_restore_dep_states_filters_state_only_and_multicmd_stamp [] {
+	print "test restore-dep-states restores state-only with exclude and multi-cmd final stamp..."
+	let fix = (make-fixture)
+	mkdir ($fix.project | path join ".bayt") ($fix.project | path join ".task" "bayt")
+	"step1\n" | save -f ($fix.project | path join "one.txt")
+	"step2\n" | save -f ($fix.project | path join "two.txt")
+	let build_manifest = ($fix.project | path join ".bayt" "bayt.build.json")
+	{
+		name: "build"
+		project: "test_proj"
+		dir: ""
+		srcs: {globs: ["input.txt"], exclude: []}
+		outs: {globs: ["bin/app"], exclude: []}
+		state: {globs: [".gobuildcache/**/*"], exclude: [".gobuildcache/skip/**"], cache: true}
+		chainedDeps: []
+		cmds: [
+			{name: "prep", do: "prep", srcs: {globs: ["one.txt"], exclude: []}}
+			{name: "compile", do: "compile", srcs: {globs: ["two.txt"], exclude: []}}
+		]
+	} | to json | save -f $build_manifest
+	{
+		name: "integrate"
+		project: "test_proj"
+		dir: ""
+		srcs: {globs: ["input.txt"], exclude: []}
+		outs: {globs: [], exclude: []}
+		state: {globs: []}
+		chainedDeps: [{name: "build", project: "test_proj", dir: ""}]
+		cmds: []
+		cache: {full: false, similar: false, remote: "readwrite"}
+	} | to json | save -f $fix.manifest
+
+	let s1 = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu run --manifest $build_manifest --cmd prep -- sh -c "echo prep" } | complete
+	})
+	assert ($s1.exit_code == 0) $s1.stderr
+	let s2 = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu run --manifest $build_manifest --cmd compile -- sh -c "mkdir -p bin .gobuildcache/ab .gobuildcache/skip && echo upstream > bin/app && echo cached > .gobuildcache/ab/obj && echo skipped > .gobuildcache/skip/noise" } | complete
+	})
+	assert ($s2.exit_code == 0) $s2.stderr
+	# Stamp target-wide build.hash (matches final cmd's target-wide cache key).
+	let st = (do { cd $fix.project; ^nu $fingerprint_nu --manifest ".bayt/bayt.build.json" --stamp-file ".task/bayt/build.hash" --update-stamp } | complete)
+	assert ($st.exit_code == 0) $st.stderr
+
+	# Downstream replaces bin/app and lacks .gobuildcache; restore-deps must
+	# recover .gobuildcache/ab/obj without overwriting downstream's bin/app or
+	# materializing excluded paths.
+	rm -rf ($fix.project | path join ".gobuildcache")
+	"downstream\n" | save -f ($fix.project | path join "bin" "app")
+	let cli = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu restore-deps --manifest $fix.manifest } | complete
+	})
+	assert ($cli.exit_code == 0) $cli.stderr
+	assert ((open ($fix.project | path join ".gobuildcache" "ab" "obj") | str trim) == "cached") "state should restore from multi-cmd final stamp"
+	assert (not (($fix.project | path join ".gobuildcache" "skip" "noise") | path exists)) "excluded state must not restore"
+	assert ((open ($fix.project | path join "bin" "app") | str trim) == "downstream") "dep ordinary out must not overwrite downstream artifact"
+
+	# Changing an input owned ONLY by non-final cmd `prep` (one.txt) must
+	# invalidate final cmd `compile`'s cache entry and update restored state.
+	"step1_v2\n" | save -f ($fix.project | path join "one.txt")
+	let s2_v2 = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu run --manifest $build_manifest --cmd compile --full -- sh -c "echo COMPILE_V2; mkdir -p bin .gobuildcache/ab && echo upstream_v2 > bin/app && echo cached_v2 > .gobuildcache/ab/obj" } | complete
+	})
+	assert ($s2_v2.exit_code == 0) $s2_v2.stderr
+	assert ($s2_v2.stdout | str contains "COMPILE_V2") "editing non-final cmd srcs must invalidate final cmd cache key"
+	let st2 = (do { cd $fix.project; ^nu $fingerprint_nu --manifest ".bayt/bayt.build.json" --stamp-file ".task/bayt/build.hash" --update-stamp } | complete)
+	assert ($st2.exit_code == 0) $st2.stderr
+	"stale\n" | save -f ($fix.project | path join ".gobuildcache" "ab" "obj")
+	let cli2 = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu restore-deps --manifest $fix.manifest } | complete
+	})
+	assert ($cli2.exit_code == 0) $cli2.stderr
+	assert ((open ($fix.project | path join ".gobuildcache" "ab" "obj") | str trim) == "cached_v2") "new snapshot key must restore over stale files on disk"
+	print "  ok\n"
+}
+
+# Two deps sharing one cache dir must each restore their own snapshot by key;
+# excluded-only files must not suppress restore; deleting state files must
+# re-trigger restore even if the marker exists.
+def test_restore_dep_states_tracks_snapshot_keys_and_excludes [] {
+	print "test restore-dep-states tracks per-dep snapshot keys and ignores excluded-only files..."
+	let fix = (make-fixture)
+	mkdir ($fix.project | path join ".bayt") ($fix.project | path join ".task" "bayt")
+	"a1\n" | save -f ($fix.project | path join "a.txt")
+	"b1\n" | save -f ($fix.project | path join "b.txt")
+	let ma = ($fix.project | path join ".bayt" "bayt.dep_a.json")
+	let mb = ($fix.project | path join ".bayt" "bayt.dep_b.json")
+	for d in [{m: $ma, name: "dep_a", src: "a.txt", file: ".gobuildcache/aa/obj_a"} {m: $mb, name: "dep_b", src: "b.txt", file: ".gobuildcache/bb/obj_b"}] {
+		{
+			name: $d.name, project: "test_proj", dir: "",
+			srcs: {globs: [$d.src], exclude: []},
+			outs: {globs: [], exclude: []},
+			state: {globs: [".gobuildcache/**/*"], exclude: [".gobuildcache/skip/**"], cache: true},
+			chainedDeps: [], cmds: [],
+		} | to json | save -f $d.m
+		rm -rf ($fix.project | path join ".gobuildcache")
+		let r = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+			do { cd $fix.project; ^nu $cache_nu run --manifest $d.m -- sh -c $"mkdir -p .gobuildcache/aa .gobuildcache/bb && rm -rf .gobuildcache/* && mkdir -p ($d.file | path dirname) && echo ($d.name) > ($d.file)" } | complete
+		})
+		assert ($r.exit_code == 0) $r.stderr
+		let st = (do { cd $fix.project; ^nu $fingerprint_nu --manifest $d.m --stamp-file $".task/bayt/($d.name).hash" --update-stamp } | complete)
+		assert ($st.exit_code == 0) $st.stderr
+	}
+
+	{
+		name: "integrate", project: "test_proj", dir: "",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: []},
+		chainedDeps: [
+			{name: "dep_a", project: "test_proj", dir: ""}
+			{name: "dep_b", project: "test_proj", dir: ""}
+		],
+		cmds: [],
+	} | to json | save -f $fix.manifest
+
+	# Excluded file alone must not suppress restore.
+	rm -rf ($fix.project | path join ".gobuildcache")
+	mkdir ($fix.project | path join ".gobuildcache" "skip")
+	"noise\n" | save -f ($fix.project | path join ".gobuildcache" "skip" "noise")
+	let r1 = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu restore-deps --manifest $fix.manifest } | complete
+	})
+	assert ($r1.exit_code == 0) $r1.stderr
+	assert ((open ($fix.project | path join ".gobuildcache" "aa" "obj_a") | str trim) == "dep_a") "dep_a must restore despite excluded noise file"
+	assert ((open ($fix.project | path join ".gobuildcache" "bb" "obj_b") | str trim) == "dep_b") "dep_b sharing .gobuildcache must not be suppressed by dep_a"
+
+	# Removing restored state files must re-trigger restore even with key markers present.
+	rm -rf ($fix.project | path join ".gobuildcache")
+	let r2 = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu restore-deps --manifest $fix.manifest } | complete
+	})
+	assert ($r2.exit_code == 0) $r2.stderr
+	assert (($fix.project | path join ".gobuildcache" "aa" "obj_a") | path exists) "deleted state files must restore even when marker remains"
+	assert (($fix.project | path join ".gobuildcache" "bb" "obj_b") | path exists)
+	print "  ok\n"
+}
+
+# Relative BAYT_CACHE_DIR must remain anchored to caller cwd during restore-deps
+# even when the project dir sits in a subdirectory (dir != ".").
+def test_restore_dep_states_relative_cache_dir [] {
+	print "test restore-dep-states honors relative BAYT_CACHE_DIR across subdirs..."
+	let fix = (make-fixture)
+	let svc = ($fix.project | path join "apps" "svc")
+	mkdir ($svc | path join ".bayt") ($svc | path join ".task" "bayt")
+	"sub\n" | save -f ($svc | path join "input.txt")
+	let build_manifest = ($svc | path join ".bayt" "bayt.build.json")
+	let int_manifest = ($svc | path join ".bayt" "bayt.integrate.json")
+	{
+		name: "build", project: "svc", dir: "apps/svc",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: [".gobuildcache/ab/*"], exclude: [], cache: true},
+		chainedDeps: [], cmds: [],
+	} | to json | save -f $build_manifest
+	{
+		name: "integrate", project: "svc", dir: "apps/svc",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: []},
+		chainedDeps: [{name: "build", project: "svc", dir: "apps/svc"}],
+		cmds: [],
+	} | to json | save -f $int_manifest
+
+	# Populate via relative cache path ".rel-cache" from $fix.project cwd.
+	let b = (with-env { BAYT_CACHE_DIR: ".rel-cache" } {
+		do { cd $fix.project; ^nu -c $"cd '($svc)'; ^nu '($cache_nu)' run --manifest '.bayt/bayt.build.json' -- sh -c 'mkdir -p .gobuildcache/ab && echo rel_ok > .gobuildcache/ab/obj'" } | complete
+	})
+	assert ($b.exit_code == 0) $b.stderr
+	let abs_from_svc = (do { cd $svc; ^nu $fingerprint_nu --manifest ".bayt/bayt.build.json" --stamp-file ".task/bayt/build.hash" --update-stamp } | complete)
+	assert ($abs_from_svc.exit_code == 0) $abs_from_svc.stderr
+	# Move that cache to $fix.project/.rel-cache so caller cwd ($fix.project) != $svc.
+	mv ($svc | path join ".rel-cache") ($fix.project | path join ".rel-cache")
+	rm -rf ($svc | path join ".gobuildcache")
+
+	let cli = (with-env { BAYT_CACHE_DIR: ".rel-cache" } {
+		do { cd $fix.project; ^nu $cache_nu restore-deps --manifest "apps/svc/.bayt/bayt.integrate.json" } | complete
+	})
+	assert ($cli.exit_code == 0) $cli.stderr
+	assert ((open ($svc | path join ".gobuildcache" "ab" "obj") | str trim) == "rel_ok") "relative BAYT_CACHE_DIR should anchor at caller cwd"
+	print "  ok\n"
+}
+
+# Local FS backend must still perform target caching and local dep state
+# restoration even when cache.remote is "none" or "deps-only".
+def test_local_backend_keeps_caching_under_remote_policies [] {
+	print "test local backend keeps caching under cache.remote none/deps-only..."
+	for mode in ["none" "deps-only"] {
+		let fix = (make-fixture)
+		mkdir ($fix.project | path join ".bayt") ($fix.project | path join ".task" "bayt")
+		let build_manifest = ($fix.project | path join ".bayt" "bayt.build.json")
+		{
+			name: "build", project: "test_proj", dir: "",
+			srcs: {globs: ["input.txt"], exclude: []},
+			outs: {globs: ["bin/app"], exclude: []},
+			state: {globs: [".gobuildcache/ab/*"], exclude: [], cache: true},
+			chainedDeps: [], cmds: [],
+		} | to json | save -f $build_manifest
+		let b = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+			do { cd $fix.project; ^nu $cache_nu run --manifest $build_manifest -- sh -c "mkdir -p bin .gobuildcache/ab && echo app > bin/app && echo local_state > .gobuildcache/ab/obj" } | complete
+		})
+		assert ($b.exit_code == 0) $b.stderr
+		let st = (do { cd $fix.project; ^nu $fingerprint_nu --manifest ".bayt/bayt.build.json" --stamp-file ".task/bayt/build.hash" --update-stamp } | complete)
+		assert ($st.exit_code == 0) $st.stderr
+
+		{
+			name: "test", project: "test_proj", dir: "",
+			srcs: {globs: ["input.txt"], exclude: []},
+			outs: {globs: ["output.txt"], exclude: []},
+			state: {globs: []},
+			chainedDeps: [{name: "build", project: "test_proj", dir: ""}],
+			cmds: [],
+			cache: {full: true, similar: false, remote: $mode},
+		} | to json | save -f $fix.manifest
+
+		rm -rf ($fix.project | path join ".gobuildcache")
+		let r1 = (run-cache $fix [sh -c "test -f .gobuildcache/ab/obj && echo local_ok > output.txt"] --full)
+		assert ($r1.exit == 0) $"local ($mode) miss failed: ($r1.exit)"
+		assert (($fix.project | path join ".gobuildcache" "ab" "obj") | path exists) $"local ($mode) must restore dep state"
+
+		rm ($fix.output)
+		let r2 = (run-cache $fix [sh -c "echo SHOULD_NOT_RUN; exit 99"] --full)
+		assert ($r2.exit == 0) $"local ($mode) --full hit must skip cmd"
+		assert (not ($r2.stdout | str contains "SHOULD_NOT_RUN"))
+		assert ((open $fix.output | str trim) == "local_ok")
+	}
+	print "  ok\n"
+}
+
+# Malformed dep manifest metadata must fail loudly rather than swallowing errors.
+def test_restore_dep_states_propagates_metadata_errors [] {
+	print "test restore-dep-states propagates malformed dep metadata errors..."
+	let fix = (make-fixture)
+	mkdir ($fix.project | path join ".bayt")
+	"not valid json {{{" | save -f ($fix.project | path join ".bayt" "bayt.build.json")
+	{
+		name: "integrate", project: "test_proj", dir: "",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: []},
+		chainedDeps: [{name: "build", project: "test_proj", dir: ""}],
+		cmds: [],
+		cache: {full: false, similar: false, remote: "readwrite"},
+	} | to json | save -f $fix.manifest
+
+	let r = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu run --manifest $fix.manifest -- sh -c "echo SHOULD_NOT_PASS" } | complete
+	})
+	assert ($r.exit_code != 0) $"malformed dep manifest must fail loudly, got exit 0: ($r.stdout)"
+	assert (not ($r.stdout | str contains "SHOULD_NOT_PASS"))
+	print "  ok\n"
+}
+
+# cache.remote ("readwrite" | "deps-only" | "none") and runtime BAYT_CACHE_REMOTE
+# override tested against a local mock bazel-remote HTTP server.
+def test_remote_mode_policies_and_validation [] {
+	print "test cache.remote policies and BAYT_CACHE_REMOTE runtime override..."
+	let fix = (make-fixture)
+
+	# Invalid BAYT_CACHE_REMOTE must fail loudly.
+	let bad = (with-env { BAYT_CACHE_DIR: $fix.cache, BAYT_CACHE_REMOTE: "bogus" } {
+		do { cd $fix.project; ^nu $cache_nu run --manifest $fix.manifest -- sh -c "echo ok" } | complete
+	})
+	assert ($bad.exit_code != 0) "invalid BAYT_CACHE_REMOTE must fail loudly"
+	assert ($bad.stderr | str contains "invalid remote cache mode")
+
+	if (which python3 | is-empty) {
+		print "  skipping HTTP mock (python3 missing)\n"
+		return
+	}
+
+	let srv_dir = (mktemp -d)
+	let port_file = ($srv_dir | path join "port")
+	let log_file = ($srv_dir | path join "requests.log")
+	let srv_py = ($srv_dir | path join "server.py")
+	'import http.server, pathlib, sys
+blobs = {}
+ac = {}
+log_path = pathlib.Path(sys.argv[2])
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def _log(self):
+        with log_path.open("a") as f:
+            f.write(f"{self.command} {self.path}\n")
+    def do_HEAD(self):
+        self._log()
+        key = self.path.removeprefix("/cas/")
+        code = 200 if (self.path.startswith("/cas/") and key in blobs) else 404
+        self.send_response(code); self.send_header("Content-Length", "0"); self.end_headers()
+    def do_PUT(self):
+        self._log()
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n)
+        if self.path.startswith("/cas/"): blobs[self.path.removeprefix("/cas/")] = body
+        elif self.path.startswith("/ac/"): ac[self.path.removeprefix("/ac/")] = body
+        self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
+    def do_GET(self):
+        self._log()
+        data = blobs.get(self.path.removeprefix("/cas/")) if self.path.startswith("/cas/") else ac.get(self.path.removeprefix("/ac/"))
+        if data is None:
+            self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
+        else:
+            self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    def do_DELETE(self):
+        self._log()
+        if self.path.startswith("/cas/"):
+            blobs.pop(self.path.removeprefix("/cas/"), None)
+        self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+tmp_port = pathlib.Path(sys.argv[1] + ".tmp")
+tmp_port.write_text(str(srv.server_address[1]))
+tmp_port.replace(sys.argv[1])
+srv.serve_forever()
+' | save -f $srv_py
+
+	let err_file = ($srv_dir | path join "stderr.log")
+	let py_pid = (do {
+		^sh -c $"python3 ($srv_py) ($port_file) ($log_file) >($err_file) 2>&1 & echo $!"
+	} | str trim)
+	for _ in 1..200 {
+		if ($port_file | path exists) and ((open --raw $port_file | str trim) | is-not-empty) { break }
+		sleep 50ms
+	}
+	if not ($port_file | path exists) {
+		let srv_err = (try { open --raw $err_file } catch { "" })
+		^kill $py_pid o> /dev/null e> /dev/null
+		rm -rf $srv_dir
+		error make { msg: $"mock bazel-remote failed to write port file: ($srv_err)" }
+	}
+	let port = (open --raw $port_file | str trim)
+	let url = $"http://127.0.0.1:($port)"
+
+	try {
+		mkdir ($fix.project | path join ".bayt") ($fix.project | path join ".task" "bayt")
+		let build_manifest = ($fix.project | path join ".bayt" "bayt.build.json")
+		{
+			name: "build", project: "test_proj", dir: "",
+			srcs: {globs: ["input.txt"], exclude: []},
+			outs: {globs: ["bin/app"], exclude: []},
+			state: {globs: [".gobuildcache/ab/*"], exclude: [], cache: true},
+			chainedDeps: [], cmds: [],
+		} | to json | save -f $build_manifest
+		{
+			name: "integrate", project: "test_proj", dir: "",
+			srcs: {globs: ["input.txt"], exclude: []},
+			outs: {globs: [], exclude: []},
+			state: {globs: []},
+			chainedDeps: [{name: "build", project: "test_proj", dir: ""}],
+			cmds: [],
+			cache: {full: false, similar: false, remote: "none"},
+		} | to json | save -f $fix.manifest
+
+		# Seed build into remote server and stamp build.hash.
+		let b = (with-env { BAYT_CACHE_URL: $url } {
+			do { cd $fix.project; ^nu $cache_nu run --manifest $build_manifest -- sh -c "mkdir -p bin .gobuildcache/ab && echo app > bin/app && echo remote_obj > .gobuildcache/ab/obj" } | complete
+		})
+		assert ($b.exit_code == 0) $b.stderr
+		let st = (do { cd $fix.project; ^nu $fingerprint_nu --manifest ".bayt/bayt.build.json" --stamp-file ".task/bayt/build.hash" --update-stamp } | complete)
+		assert ($st.exit_code == 0) $st.stderr
+		let app_sha = (open --raw ($fix.project | path join "bin" "app") | hash sha256)
+		let obj_sha = (open --raw ($fix.project | path join ".gobuildcache" "ab" "obj") | hash sha256)
+
+		# 1. Default cache.remote: "none" on integrate makes ZERO HTTP calls.
+		rm -rf ($fix.project | path join ".gobuildcache")
+		"" | save -f $log_file
+		let r_none = (with-env { BAYT_CACHE_URL: $url } {
+			do { cd $fix.project; ^nu $cache_nu run --manifest $fix.manifest -- sh -c "test ! -d .gobuildcache && echo NO_REMOTE" } | complete
+		})
+		assert ($r_none.exit_code == 0) $r_none.stderr
+		assert ($r_none.stdout | str contains "NO_REMOTE")
+		assert ((open --raw $log_file | str trim) | is-empty) $"remote=none must make zero HTTP requests, got: (open --raw $log_file)"
+
+		# 2. Evict bin/app blob from CAS, then verify runtime override BAYT_CACHE_REMOTE=deps-only
+		#    restores ONLY state blobs (.gobuildcache/ab/obj) and never fetches bin/app.
+		^curl --silent --fail -X DELETE $"($url)/cas/($app_sha)"
+		"downstream_bin\n" | save -f ($fix.project | path join "bin" "app")
+		rm -rf ($fix.project | path join ".gobuildcache")
+		"" | save -f $log_file
+		let r_deps = (with-env { BAYT_CACHE_URL: $url, BAYT_CACHE_REMOTE: "deps-only" } {
+			do { cd $fix.project; ^nu $cache_nu run --manifest $fix.manifest -- sh -c "test -f .gobuildcache/ab/obj && cat .gobuildcache/ab/obj" } | complete
+		})
+		assert ($r_deps.exit_code == 0) $r_deps.stderr
+		assert ($r_deps.stdout | str contains "remote_obj") "BAYT_CACHE_REMOTE=deps-only should restore dep state"
+		assert ((open ($fix.project | path join "bin" "app") | str trim) == "downstream_bin") "dep ordinary out must not be overwritten"
+		let reqs = (open --raw $log_file | lines)
+		assert (($reqs | where { |l| $l | str starts-with "PUT " } | is-empty)) $"deps-only must not PUT: ($reqs)"
+		assert (($reqs | where { |l| $l | str starts-with "GET /ac/" } | length) == 1) $"deps-only should GET exactly dep /ac/: ($reqs)"
+		assert (($reqs | where { |l| $l == $"GET /cas/($obj_sha)" } | length) == 1) $"deps-only should fetch state blob: ($reqs)"
+		assert (($reqs | where { |l| $l == $"GET /cas/($app_sha)" } | is-empty)) $"deps-only must not fetch ordinary out blob: ($reqs)"
+
+		# 3. Brace-alternation state globs on bazel-remote restore all branches cleanly.
+		let brace_manifest = ($fix.project | path join ".bayt" "bayt.brace.json")
+		{
+			name: "brace", project: "test_proj", dir: "",
+			srcs: {globs: ["input.txt"], exclude: []},
+			outs: {globs: ["bin/unused", "cache/skipdir/sub/f"], exclude: []},
+			state: {globs: ["cache/{objects,index,skipdir}/**/*"], exclude: ["cache/{objects,index}/skip*", "cache/skipdir/"], cache: true},
+			chainedDeps: [], cmds: [],
+		} | to json | save -f $brace_manifest
+		let brace_int = ($fix.project | path join ".bayt" "bayt.braceint.json")
+		{
+			name: "braceint", project: "test_proj", dir: "",
+			srcs: {globs: ["input.txt"], exclude: []},
+			outs: {globs: [], exclude: []},
+			state: {globs: []},
+			chainedDeps: [{name: "brace", project: "test_proj", dir: ""}],
+			cmds: [],
+			cache: {full: false, similar: false, remote: "deps-only"},
+		} | to json | save -f $brace_int
+		let br_run = (with-env { BAYT_CACHE_URL: $url } {
+			do { cd $fix.project; ^nu $cache_nu run --manifest $brace_manifest -- sh -c "mkdir -p bin cache/objects cache/index cache/skipdir/sub && echo x > bin/unused && echo o > cache/objects/a && echo i > cache/index/b && echo s > cache/objects/skip_me && echo d > cache/skipdir/sub/f" } | complete
+		})
+		assert ($br_run.exit_code == 0) $br_run.stderr
+		let br_st = (do { cd $fix.project; ^nu $fingerprint_nu --manifest ".bayt/bayt.brace.json" --stamp-file ".task/bayt/brace.hash" --update-stamp } | complete)
+		assert ($br_st.exit_code == 0) $br_st.stderr
+		rm -rf ($fix.project | path join "cache")
+		let br_res = (with-env { BAYT_CACHE_URL: $url } {
+			do { cd $fix.project; ^nu $cache_nu restore-deps --manifest $brace_int } | complete
+		})
+		assert ($br_res.exit_code == 0) $br_res.stderr
+		assert ((open ($fix.project | path join "cache" "objects" "a") | str trim) == "o")
+		assert ((open ($fix.project | path join "cache" "index" "b") | str trim) == "i")
+		assert (not (($fix.project | path join "cache" "objects" "skip_me") | path exists))
+		assert (not (($fix.project | path join "cache" "skipdir" "sub" "f") | path exists))
+	} catch { |err|
+		^kill $py_pid o> /dev/null e> /dev/null
+		rm -rf $srv_dir
+		error make { msg: $err.msg }
+	}
+	^kill $py_pid o> /dev/null e> /dev/null
+	rm -rf $srv_dir
+	print "  ok\n"
+}
+
+# Editing a file excluded by non-final cmd `prep` but consumed by final cmd
+# `compile` must invalidate `compile`'s target-wide cache key.
+def test_multicmd_per_cmd_exclude_invalidates_final_cache_key [] {
+	print "test multi-cmd per-cmd exclude preserves compile inputs in target key..."
+	let fix = (make-fixture)
+	"shared_v1\n" | save -f ($fix.project | path join "shared.txt")
+	{
+		name: "build", project: "test_proj", dir: "",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: ["out/app.txt"], exclude: []},
+		state: {globs: []},
+		chainedDeps: [],
+		cmds: [
+			{name: "prep", do: "prep", srcs: {globs: ["input.txt", "shared.txt"], exclude: ["shared.txt"]}}
+			{name: "compile", do: "compile", srcs: {globs: ["shared.txt"], exclude: []}}
+		]
+	} | to json | save -f $fix.manifest
+
+	let r1 = (run-cache $fix [sh -c "mkdir -p out && cp shared.txt out/app.txt"] --full --cmd-name compile)
+	assert ($r1.exit == 0)
+	assert ((open ($fix.project | path join "out" "app.txt") | str trim) == "shared_v1")
+
+	"shared_v2\n" | save -f ($fix.project | path join "shared.txt")
+	let r2 = (run-cache $fix [sh -c "echo COMPILE_RERAN; mkdir -p out && cp shared.txt out/app.txt"] --full --cmd-name compile)
+	assert ($r2.exit == 0)
+	assert ($r2.stdout | str contains "COMPILE_RERAN") "editing shared.txt must miss even when excluded by prep"
+	assert ((open ($fix.project | path join "out" "app.txt") | str trim) == "shared_v2")
+	print "  ok\n"
+}
+
+# Brace-alternation state globs and excludes match identically on local restore.
+def test_brace_globs_store_and_restore_state [] {
+	print "test brace-alternation state globs store and restore locally..."
+	let fix = (make-fixture)
+	mkdir ($fix.project | path join ".bayt") ($fix.project | path join ".task" "bayt")
+	let dep_m = ($fix.project | path join ".bayt" "bayt.build.json")
+	{
+		name: "build", project: "test_proj", dir: "",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: ["cache/{objects,index}/*"], exclude: ["cache/{objects,index}/skip*"], cache: true},
+		chainedDeps: [], cmds: [],
+	} | to json | save -f $dep_m
+	let int_m = ($fix.project | path join ".bayt" "bayt.integrate.json")
+	{
+		name: "integrate", project: "test_proj", dir: "",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: []},
+		chainedDeps: [{name: "build", project: "test_proj", dir: ""}],
+		cmds: [],
+	} | to json | save -f $int_m
+
+	let b = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu run --manifest $dep_m -- sh -c "mkdir -p cache/objects cache/index && echo o1 > cache/objects/a && echo i1 > cache/index/b && echo x > cache/objects/skip_me" } | complete
+	})
+	assert ($b.exit_code == 0) $b.stderr
+	let st = (do { cd $fix.project; ^nu $fingerprint_nu --manifest ".bayt/bayt.build.json" --stamp-file ".task/bayt/build.hash" --update-stamp } | complete)
+	assert ($st.exit_code == 0) $st.stderr
+
+	rm -rf ($fix.project | path join "cache")
+	let r = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu restore-deps --manifest $int_m } | complete
+	})
+	assert ($r.exit_code == 0) $r.stderr
+	assert ((open ($fix.project | path join "cache" "objects" "a") | str trim) == "o1")
+	assert ((open ($fix.project | path join "cache" "index" "b") | str trim) == "i1")
+	assert (not (($fix.project | path join "cache" "objects" "skip_me") | path exists))
+	let marker = (open ($fix.project | path join ".task" "bayt" ".state-restored" "build.json"))
+	assert (($marker.paths | length) == 2) $"expected 2 restored paths in marker, got: ($marker)"
+	print "  ok\n"
+}
+
+# Multi-cmd wrapper `cache publish` publishes target-wide outs/state under the
+# new target key when only a non-final command ran and the final cmd was skipped.
+def test_multicmd_publish_skips_when_final_up_to_date [] {
+	print "test multi-cmd cache publish writes new target snapshot when final cmd is skipped..."
+	let fix = (make-fixture)
+	mkdir ($fix.project | path join ".bayt") ($fix.project | path join ".task" "bayt")
+	"p1\n" | save -f ($fix.project | path join "one.txt")
+	"c1\n" | save -f ($fix.project | path join "two.txt")
+	let build_m = ($fix.project | path join ".bayt" "bayt.build.json")
+	{
+		name: "build", project: "test_proj", dir: "",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: ["bin/app"], exclude: []},
+		state: {globs: [".gobuildcache/ab/*"], exclude: [], cache: true},
+		chainedDeps: [],
+		cmds: [
+			{name: "prep", do: "prep", srcs: {globs: ["one.txt"], exclude: []}}
+			{name: "compile", do: "compile", srcs: {globs: ["two.txt"], exclude: []}}
+		]
+	} | to json | save -f $build_m
+	let int_m = ($fix.project | path join ".bayt" "bayt.integrate.json")
+	{
+		name: "integrate", project: "test_proj", dir: "",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: []},
+		chainedDeps: [{name: "build", project: "test_proj", dir: ""}],
+		cmds: [],
+	} | to json | save -f $int_m
+
+	# Edit only non-final `prep` input (`one.txt`) which produces updated state while
+	# final `compile` is up-to-date and skipped cleanly by go-task `status:`.
+	"p2\n" | save -f ($fix.project | path join "one.txt")
+	let prep_run = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu run --manifest $build_m --cmd prep -- sh -c "mkdir -p bin .gobuildcache/ab && echo app > bin/app && echo prep_v2_state > .gobuildcache/ab/obj" } | complete
+	})
+	assert ($prep_run.exit_code == 0) $prep_run.stderr
+
+	let pub1 = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu publish --manifest $build_m } | complete
+	})
+	assert ($pub1.exit_code == 0) $pub1.stderr
+	assert ($pub1.stderr | str contains "BAYT_CACHE PUBLISH") $"publish should write missing entry: ($pub1.stderr)"
+
+	# Second publish under unchanged inputs is a no-op.
+	let pub2 = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu publish --manifest $build_m } | complete
+	})
+	assert ($pub2.exit_code == 0) $pub2.stderr
+	assert (not ($pub2.stderr | str contains "BAYT_CACHE PUBLISH")) $"second publish should be a no-op: ($pub2.stderr)"
+
+	let st = (do { cd $fix.project; ^nu $fingerprint_nu --manifest ".bayt/bayt.build.json" --stamp-file ".task/bayt/build.hash" --update-stamp } | complete)
+	assert ($st.exit_code == 0) $st.stderr
+	rm -rf ($fix.project | path join ".gobuildcache")
+	let rest = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu restore-deps --manifest $int_m } | complete
+	})
+	assert ($rest.exit_code == 0) $rest.stderr
+	assert ((open ($fix.project | path join ".gobuildcache" "ab" "obj") | str trim) == "prep_v2_state")
+	print "  ok\n"
+}
+
+# Partial ORAS state restore failure must roll back already-moved files and
+# avoid writing a `.state-restored/<dep>.json` marker.
+def test_oras_partial_restore_rolls_back [] {
+	print "test ORAS partial state restore rolls back moved files..."
+	let fix = (make-fixture)
+	mkdir ($fix.project | path join ".bayt") ($fix.project | path join ".task" "bayt")
+	let bin_dir = ($fix.project | path join "fake-bin")
+	mkdir $bin_dir
+	let fake_oras = ($bin_dir | path join "oras")
+	"#!/bin/sh
+cmd=\"$1\"
+shift
+if [ \"$cmd\" = \"manifest\" ] && [ \"$1\" = \"fetch\" ]; then
+  exit 0
+fi
+if [ \"$cmd\" = \"pull\" ]; then
+  out=\"\"
+  while [ \"$#\" -gt 0 ]; do
+    if [ \"$1\" = \"--output\" ]; then
+      out=\"$2\"
+      shift 2
+    else
+      shift
+    fi
+  done
+  mkdir -p \"$out/state/a\" \"$out/state/b\"
+  echo good > \"$out/state/a/ok.txt\"
+  echo blocked > \"$out/state/b/blocked.txt\"
+  exit 0
+fi
+exit 1
+" | save -f $fake_oras
+	let real_mise = (which mise | get -o 0.path | default "mise")
+	let fake_mise = ($bin_dir | path join "mise")
+	('#!/bin/sh
+if [ "$1" = "tool-stub" ]; then
+  case "$2" in
+    *oras.toml|*oras.musl.toml)
+      shift 2
+      exec "__FAKE_ORAS__" "$@"
+      ;;
+  esac
+fi
+exec "__REAL_MISE__" "$@"
+' | str replace "__FAKE_ORAS__" $fake_oras | str replace "__REAL_MISE__" $real_mise) | save -f $fake_mise
+	^chmod +x $fake_oras $fake_mise
+
+	# Pre-place a regular file at state/b so moving state/b/blocked.txt fails on mkdir.
+	mkdir ($fix.project | path join "state")
+	"not_a_dir\n" | save -f ($fix.project | path join "state" "b")
+
+	let dep_m = ($fix.project | path join ".bayt" "bayt.build.json")
+	{
+		name: "build", project: "test_proj", dir: "",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: ["state/**/*"], exclude: [], cache: true},
+		chainedDeps: [], cmds: [],
+	} | to json | save -f $dep_m
+	let dep_hash = ("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+	$dep_hash | save -f ($fix.project | path join ".task" "bayt" "build.hash")
+
+	let int_m = ($fix.project | path join ".bayt" "bayt.integrate.json")
+	{
+		name: "integrate", project: "test_proj", dir: "",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: []},
+		chainedDeps: [{name: "build", project: "test_proj", dir: ""}],
+		cmds: [],
+		cache: {full: false, similar: false, remote: "deps-only"},
+	} | to json | save -f $int_m
+
+	let new_path = ([$bin_dir] ++ $env.PATH)
+	let r = (with-env { BAYT_CACHE_REGISTRY: "example.invalid/repo", PATH: $new_path } {
+		do { cd $fix.project; ^nu $cache_nu restore-deps --manifest $int_m } | complete
+	})
+	assert ($r.exit_code == 0) $r.stderr
+	assert (not (($fix.project | path join "state" "a" "ok.txt") | path exists)) "partial ORAS restore must roll back already moved files"
+	assert (not (($fix.project | path join ".task" "bayt" ".state-restored" "build.json") | path exists)) "failed partial restore must not write state-restored marker"
+	assert ($r.stderr | str contains "partial state cleared")
+	print "  ok\n"
+}
+
+# Helper to create a fake oras + mise stub pair on PATH outputting fixed state files.
+def make-fake-oras-bin [dir: path]: nothing -> list<any> {
+	let bin_dir = ($dir | path join "fake-bin")
+	mkdir $bin_dir
+	let fake_oras = ($bin_dir | path join "oras")
+	"#!/bin/sh
+cmd=\"$1\"
+shift
+if [ \"$cmd\" = \"manifest\" ] && [ \"$1\" = \"fetch\" ]; then
+  exit 0
+fi
+if [ \"$cmd\" = \"pull\" ]; then
+  out=\"\"
+  while [ \"$#\" -gt 0 ]; do
+    if [ \"$1\" = \"--output\" ]; then
+      out=\"$2\"
+      shift 2
+    else
+      shift
+    fi
+  done
+  mkdir -p \"$out/state/a\"
+  echo good > \"$out/state/a/ok.txt\"
+  exit 0
+fi
+exit 1
+" | save -f $fake_oras
+	let real_mise = (which mise | get -o 0.path | default "mise")
+	let fake_mise = ($bin_dir | path join "mise")
+	('#!/bin/sh
+if [ "$1" = "tool-stub" ]; then
+  case "$2" in
+    *oras.toml|*oras.musl.toml)
+      shift 2
+      exec "__FAKE_ORAS__" "$@"
+      ;;
+  esac
+fi
+exec "__REAL_MISE__" "$@"
+' | str replace "__FAKE_ORAS__" $fake_oras | str replace "__REAL_MISE__" $real_mise) | save -f $fake_mise
+	^chmod +x $fake_oras $fake_mise
+	([$bin_dir] ++ $env.PATH)
+}
+
+# Within one multi-cmd run (`prep` -> `compile`) both cmds share an overlay
+# token; once `compile` (or `publish`) finishes, the next incremental run where
+# `prep` is skipped receives a fresh token so obsolete projections reset.
+def test_multicmd_overlay_token_refreshes_when_first_skipped [] {
+	print "test multi-cmd overlay token refreshes across incremental runs..."
+	let fix = (make-fixture)
+	"p1\n" | save -f ($fix.project | path join "one.txt")
+	"c1\n" | save -f ($fix.project | path join "two.txt")
+	{
+		name: "build", project: "test_proj", dir: "",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: ["out/app.txt"], exclude: []},
+		state: {globs: [".gobuildcache/[0-9a-f][0-9a-f]/*"], exclude: [], cache: true},
+		chainedDeps: [],
+		cmds: [
+			{name: "prep", do: "prep", srcs: {globs: ["one.txt"], exclude: []}}
+			{name: "compile", do: "compile", srcs: {globs: ["two.txt"], exclude: []}}
+		]
+	} | to json | save -f $fix.manifest
+
+	let p1 = (run-cache $fix [sh -c 'mkdir -p out; echo "$BAYT_CACHE_OVERLAY_TOKEN" > tok1.txt; echo app > out/app.txt'] --cmd-name prep)
+	assert ($p1.exit == 0)
+	let c1 = (run-cache $fix [sh -c 'echo "$BAYT_CACHE_OVERLAY_TOKEN" > tok2.txt'] --cmd-name compile)
+	assert ($c1.exit == 0)
+	let t1 = (open --raw ($fix.project | path join "tok1.txt") | str trim)
+	let t2 = (open --raw ($fix.project | path join "tok2.txt") | str trim)
+	assert ($t1 | is-not-empty)
+	assert ($t1 == $t2) "cmds within one multi-cmd run must share BAYT_CACHE_OVERLAY_TOKEN"
+
+	# Next incremental run skips `prep` and edits only `two.txt`: `compile` must get a new token.
+	"c2\n" | save -f ($fix.project | path join "two.txt")
+	let c2 = (run-cache $fix [sh -c 'echo "$BAYT_CACHE_OVERLAY_TOKEN" > tok3.txt'] --cmd-name compile)
+	assert ($c2.exit == 0)
+	let t3 = (open --raw ($fix.project | path join "tok3.txt") | str trim)
+	assert ($t3 | is-not-empty)
+	assert ($t3 != $t1) "next incremental run skipping first cmd must mint a new overlay token"
+
+	# Running `prep` then `publish` (simulating `compile` skipped by go-task status)
+	# must also clear the token file so a later `compile`-only run gets a fresh token.
+	let p2 = (run-cache $fix [sh -c 'echo "$BAYT_CACHE_OVERLAY_TOKEN" > tok4.txt'] --cmd-name prep)
+	assert ($p2.exit == 0)
+	let t4 = (open --raw ($fix.project | path join "tok4.txt") | str trim)
+	let pub = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu publish --manifest $fix.manifest } | complete
+	})
+	assert ($pub.exit_code == 0) $pub.stderr
+	"c3\n" | save -f ($fix.project | path join "two.txt")
+	let c3 = (run-cache $fix [sh -c 'echo "$BAYT_CACHE_OVERLAY_TOKEN" > tok5.txt'] --cmd-name compile)
+	assert ($c3.exit == 0)
+	let t5 = (open --raw ($fix.project | path join "tok5.txt") | str trim)
+	assert ($t5 != $t4) "publish must clear overlay token before next compile-only run"
+	print "  ok\n"
+}
+
+# Overlapping state globs must deduplicate before ORAS moves files so a second
+# move of the same staged file does not fail and trigger rollback.
+def test_oras_overlapping_state_globs_restore_cleanly [] {
+	print "test ORAS overlapping state globs deduplicate before restore..."
+	let fix = (make-fixture)
+	mkdir ($fix.project | path join ".bayt") ($fix.project | path join ".task" "bayt")
+	let new_path = (make-fake-oras-bin $fix.project)
+
+	let dep_m = ($fix.project | path join ".bayt" "bayt.build.json")
+	{
+		name: "build", project: "test_proj", dir: "",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: ["state/**/*", "state/a/*"], exclude: [], cache: true},
+		chainedDeps: [], cmds: [],
+	} | to json | save -f $dep_m
+	"deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef" | save -f ($fix.project | path join ".task" "bayt" "build.hash")
+
+	let int_m = ($fix.project | path join ".bayt" "bayt.integrate.json")
+	{
+		name: "integrate", project: "test_proj", dir: "",
+		srcs: {globs: ["input.txt"], exclude: []},
+		outs: {globs: [], exclude: []},
+		state: {globs: []},
+		chainedDeps: [{name: "build", project: "test_proj", dir: ""}],
+		cmds: [],
+		cache: {full: false, similar: false, remote: "deps-only"},
+	} | to json | save -f $int_m
+
+	let r = (with-env { BAYT_CACHE_REGISTRY: "example.invalid/repo", PATH: $new_path } {
+		do { cd $fix.project; ^nu $cache_nu restore-deps --manifest $int_m } | complete
+	})
+	assert ($r.exit_code == 0) $r.stderr
+	assert ((open ($fix.project | path join "state" "a" "ok.txt") | str trim) == "good")
+	let marker = (open ($fix.project | path join ".task" "bayt" ".state-restored" "build.json"))
+	assert (($marker.paths | length) == 1) $"expected 1 deduplicated path, got: ($marker)"
+	print "  ok\n"
+}
+
+# Corrupt local entries (failed local-verify) must be quarantined and replaced
+# cleanly by `cache publish` rather than skipping with a false PUBLISH log.
+def test_publish_quarantines_corrupt_local_entry [] {
+	print "test cache publish quarantines corrupt local entry and republishes..."
+	let fix = (make-fixture)
+	let r1 = (run-cache $fix [sh -c "echo fresh_out > output.txt"])
+	assert ($r1.exit == 0)
+
+	let stored_outs = (glob (cache-pat $fix.cache "*/*/outs/output.txt") --no-dir)
+	assert (($stored_outs | length) == 1)
+	rm ($stored_outs | first)
+
+	let pub = (with-env { BAYT_CACHE_DIR: $fix.cache } {
+		do { cd $fix.project; ^nu $cache_nu publish --manifest $fix.manifest } | complete
+	})
+	assert ($pub.exit_code == 0) $pub.stderr
+	assert ($pub.stderr | str contains "corrupt entry quarantined")
+	assert ($pub.stderr | str contains "BAYT_CACHE PUBLISH")
+
+	rm $fix.output
+	let hit = (run-cache $fix [sh -c "echo SHOULD_NOT_RUN; exit 99"] --full)
+	assert ($hit.exit == 0) "republished entry must restore under --full"
+	assert ((open $fix.output | str trim) == "fresh_out")
 	print "  ok\n"
 }
 

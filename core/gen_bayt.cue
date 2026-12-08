@@ -198,7 +198,7 @@ _expandCopy: {
 		// plain entries get the `:srcs` variant if it exists in
 		// _depManifests (skip otherwise — parent had no srcs synthetic).
 		for n, t in _project.targets if t != null
-		if t.dockerfile != _|_ {
+		if t.dockerfile != _|_ if !_isBuildless[n] {
 			"\(n)_srcs": list.Concat([
 				[for d in _targetCrossDeps[n] if strings.HasSuffix(d.name, "_srcs") {d}],
 				[for d in _targetCrossDeps[n]
@@ -289,7 +289,7 @@ _expandCopy: {
 		let _overlay = len(_project.compose.includes) > 0
 		let _hasProcs = len(_procsMap) > 0
 		out: list.Concat([
-			[".bayt/compose.\(n).yaml", ".bayt/Dockerfile.\(n)", ".bayt/bayt.\(n).json", ".bayt/Taskfile.yml", ".bayt/Taskfile.bayt.yml"],
+			[".bayt/compose.\(n).yaml", if !_isBuildless[n] {".bayt/Dockerfile.\(n)"}, ".bayt/bayt.\(n).json", ".bayt/Taskfile.yml", ".bayt/Taskfile.bayt.yml"],
 			[if t.taskfile != _|_ {[".bayt/Taskfile.\(n).yaml"]}, []][0],
 			[if _isUp {[".bayt/compose.\(n).closure.yaml"]}, []][0],
 			[if _hasProcs {[".bayt/process-compose.yaml"]}, []][0],
@@ -328,7 +328,7 @@ _expandCopy: {
 	_sameProjectOutsByName: {
 		for n, t in _project.targets if t != null {
 			(n): t.outs
-			if t.dockerfile != _|_ {
+			if t.dockerfile != _|_ if !_isBuildless[n] {
 				"\(n)_srcs": {
 					globs:   _ownSrcGlobs[n]
 					exclude: list.Concat([(_expandGlobs & {in: t.srcs.defaultExclude}).out, t.srcs.exclude])
@@ -429,7 +429,7 @@ _expandCopy: {
 		// pick up `:bar:srcs` automatically when the parent foo chains
 		// to bar in same-project.
 		for n, t in _project.targets if t != null
-		if t.dockerfile != _|_ {
+		if t.dockerfile != _|_ if !_isBuildless[n] {
 			"\(n)_srcs": (_uniqStrings & {
 				in: list.Concat([
 					[for dep in _transitiveDeps[n] if strings.HasSuffix(dep, "_srcs") {dep}],
@@ -442,6 +442,48 @@ _expandCopy: {
 		}
 	}
 
+	// Build-less compose-image target: `dockerfile.from == null` with no
+	// Dockerfile body/directives/srcs/env/entrypoint/expose/cmds and `compose.image` set.
+	// Emits a pure `image:` compose service with no Dockerfile.<n> and no build: block.
+	_isBuildless: {
+		for n, t in _project.targets if t != null {
+			let _dockerCmdCount = len([for c in t.cmds if [if c.dockerfile != _|_ {c.dockerfile != null}, true][0] {c}])
+			let _defaultCopyCount = [if t.dockerfile != _|_ && t.dockerfile.defaultCopy != null {len([for _, e in t.dockerfile.defaultCopy if e != null {e}])}, 0][0]
+			let _defaultPreambleCount = [if t.dockerfile != _|_ && t.dockerfile.defaultPreamble != null {len([for _, e in t.dockerfile.defaultPreamble if e != null {e}])}, 0][0]
+			let _exposeCount = [if t.expose != _|_ {len(t.expose)}, 0][0]
+			(n): [
+				if t.dockerfile != _|_
+				if t.dockerfile.from == null
+				if t.compose != _|_
+				if t.compose.image != _|_
+				if t.compose.build == _|_
+				if len(_ownSrcGlobs[n]) == 0
+				if len(t.env) == 0
+				if t.entrypoint == _|_
+				if _exposeCount == 0
+				if !t.dockerfile.incremental
+				if _dockerCmdCount == 0
+				if len(t.dockerfile.copy) == 0
+				if _defaultCopyCount == 0
+				if len(t.dockerfile.preamble) == 0
+				if _defaultPreambleCount == 0
+				if len(t.dockerfile.epilogue) == 0
+				if len(t.dockerfile.add) == 0
+				if len(t.dockerfile.expose) == 0
+				if len(t.dockerfile.mounts) == 0
+				if len(t.dockerfile.secrets) == 0
+				if len(t.dockerfile.extra_hosts) == 0
+				if t.dockerfile.workdir == _|_
+				if t.dockerfile.user == _|_
+				if t.dockerfile.healthcheck == null
+				if t.dockerfile.entrypoint == null
+				if t.dockerfile.cmd == null
+				if t.dockerfile.finalCopy == _|_ {true},
+				false,
+			][0]
+		}
+	}
+
 	// True iff the target has a dockerfile and a non-empty same-project source
 	// closure (own srcs, or a direct dep that itself emits a `_srcs`). Surfaced
 	// as the `emitsSrcs` manifest field; every srcs gate (_srcsEmit,
@@ -451,7 +493,7 @@ _expandCopy: {
 	_emitsSrcs: {
 		for n, t in _project.targets if t != null {
 			(n): [
-				if t.dockerfile == _|_ {false},
+				if t.dockerfile == _|_ || _isBuildless[n] {false},
 				if len(_ownSrcGlobs[n]) > 0 {true},
 				// `!= _|_` skips dep names that aren't targets (e.g. the `bayt`
 				// synthetic from `:bayt`) — never part of the `_srcs` closure.
@@ -518,7 +560,7 @@ _expandCopy: {
 			(n): (_computeTransitiveCross & {name: n}).out
 		}
 		for n, t in _project.targets if t != null
-		if t.dockerfile != _|_ {
+		if t.dockerfile != _|_ if !_isBuildless[n] {
 			"\(n)_srcs": (_computeTransitiveCross & {name: "\(n)_srcs"}).out
 		}
 	}
@@ -717,7 +759,15 @@ _expandCopy: {
 				}
 				srcs:       _targetSrcs
 				outs:       t.outs
-				state:      t.state
+				state: {
+					globs: t.state.globs
+					if t.state.exclude != _|_ if len(t.state.exclude) > 0 {
+						exclude: t.state.exclude
+					}
+					if t.state.cache != _|_ if t.state.cache {
+						cache: true
+					}
+				}
 				env:        t.env
 				visibility: t.visibility
 				// Passthrough emission entries ride the manifest so a
@@ -730,6 +780,7 @@ _expandCopy: {
 				// The one srcs-emission gate (read here, in gen_compose, and by
 				// cross-project consumers via G.depManifests). See _emitsSrcs.
 				emitsSrcs: _emitsSrcs[n]
+				if _isBuildless[n] {buildless: true}
 
 				// Deps normalized to name strings (direct only).
 				deps: _depNames
@@ -912,7 +963,13 @@ _expandCopy: {
 				// generating the wrapping invocation. Snapshotted for
 				// debuggability — the actual --full / --similar flags in
 				// the Taskfile are what cache.nu sees.
-				cache: t.cache
+				cache: {
+					full:    t.cache.full
+					similar: t.cache.similar
+					if t.cache.remote != _|_ if t.cache.remote != "readwrite" {
+						remote: t.cache.remote
+					}
+				}
 			}
 		}
 
@@ -934,7 +991,7 @@ _expandCopy: {
 		// Each carries the parent's upClosure — a synthetic's compose graph
 		// is a subset of it.
 		for n, t in _project.targets if t != null
-		if t.dockerfile != _|_ {
+		if t.dockerfile != _|_ if !_isBuildless[n] {
 			// outs = the full transitive source closure the `_srcs` image
 			// carries: union own-srcs globs over {self} ∪ same-project
 			// transitive deps, so a dep-fed target still reports what it packages.

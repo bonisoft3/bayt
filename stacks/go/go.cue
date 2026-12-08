@@ -13,14 +13,18 @@ package go
 // real caches on the host (one command serves both). `scope: "global"`, shared
 // like a dev machine's single GOMODCACHE/GOCACHE: safe because go verifies
 // entries (go.sum, build-cache action-ID hashes).
-_modCacheMount:   {type: "cache", target: "/root/go/pkg/mod", scope: "global", sharing: "shared"}
-_buildCacheMount: {type: "cache", target: "/root/.cache/go-build", scope: "global", sharing: "shared"}
+_modCacheMount:     {type: "cache", target: "/root/go/pkg/mod", scope: "global", sharing: "shared"}
+_buildCacheMount:   {type: "cache", target: "/root/.cache/go-build", scope: "global", sharing: "shared"}
 
 // The materialized module closure's project-local home.
 depsDir: ".gomodcache"
 
-// The materialized build-cache closure's project-local home (opt-in via bakeBuildCache).
+// The materialized build-cache closure's project-local home (opt-in via bakeBuildCache or cacheOverlay).
 buildCacheDir: ".gobuildcache"
+
+// Per-target locked active projection for cacheOverlay; concurrent builds share
+// _buildCacheMount (/root/.cache/go-build) without racing active [0-9a-f][0-9a-f]/* buckets.
+_overlayActiveMount: {type: "cache", target: buildCacheDir, scope: "target", sharing: "locked"}
 
 // _twoPhase — mount-as-proxy download. Phase 1 (`download`) fills the
 // mount; phase 2 (`materialize`, `network:"none"`) re-resolves against it
@@ -73,12 +77,15 @@ _goCacheProgSource: #"""
 		"crypto/sha256"
 		"encoding/hex"
 		"encoding/json"
+		"errors"
+		"flag"
 		"fmt"
 		"io"
 		"os"
 		"path/filepath"
 		"strconv"
 		"strings"
+		"syscall"
 		"time"
 	)
 
@@ -182,9 +189,11 @@ _goCacheProgSource: #"""
 		return os.Rename(tmp, dst)
 	}
 
-	func copyOutput(src, dst string, size int64) error {
-		if info, err := os.Stat(dst); err == nil && !info.IsDir() && info.Size() == size {
-			return nil
+	func copyOutput(src, dst string, size int64, replace bool) error {
+		if !replace {
+			if info, err := os.Stat(dst); err == nil && !info.IsDir() && info.Size() == size {
+				return nil
+			}
 		}
 		in, err := os.Open(src)
 		if err != nil {
@@ -213,7 +222,74 @@ _goCacheProgSource: #"""
 		return os.Rename(tmp, dst)
 	}
 
-	func materializeOne(upstreamDir, localDir, hexID string) (out []byte, size int64, tm time.Time, localOutPath string, ok bool, err error) {
+	func linkOrCopy(src, dst string, size int64, replace bool) error {
+		srcInfo, err := os.Stat(src)
+		if err != nil {
+			return err
+		}
+		if dstInfo, err := os.Stat(dst); err == nil && !dstInfo.IsDir() {
+			if os.SameFile(srcInfo, dstInfo) || (!replace && dstInfo.Size() == size) {
+				return nil
+			}
+		}
+		tmp := filepath.Join(filepath.Dir(dst), fmt.Sprintf(".p%d-%d", os.Getpid(), time.Now().UnixNano()))
+		if err := os.Link(src, tmp); err == nil {
+			if err := os.Rename(tmp, dst); err != nil {
+				os.Remove(tmp)
+				return err
+			}
+			// POSIX rename(2) is a no-op when both names already reference the same
+			// inode, leaving tmp behind under a concurrent link race.
+			_ = os.Remove(tmp)
+			return nil
+		} else if !errors.Is(err, syscall.EXDEV) {
+			return err
+		}
+		return copyOutput(src, dst, size, replace)
+	}
+
+	// Pre-seed upstreamDir from any files already in localDir/[0-9a-f][0-9a-f]
+	// (e.g. restored by `cache.nu --similar`), then reset localDir's active
+	// buckets so only the current build's closure is projected.
+	func preseedAndReset(localDir, upstreamDir string) error {
+		buckets, err := os.ReadDir(localDir)
+		if err != nil {
+			return err
+		}
+		for _, b := range buckets {
+			name := b.Name()
+			if !b.IsDir() || len(name) != 2 || strings.HasPrefix(name, ".") {
+				continue
+			}
+			bPath := filepath.Join(localDir, name)
+			entries, err := os.ReadDir(bPath)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+					continue
+				}
+				info, err := e.Info()
+				if err != nil {
+					return err
+				}
+				src := filepath.Join(bPath, e.Name())
+				dst := filepath.Join(upstreamDir, name, e.Name())
+				// Action records (-a) are fixed-width (175 bytes) and mutable on rebuild.
+				replace := strings.HasSuffix(e.Name(), "-a")
+				if err := linkOrCopy(src, dst, info.Size(), replace); err != nil {
+					return err
+				}
+			}
+			if err := os.RemoveAll(bPath); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	func materializeOne(upstreamDir, localDir, hexID string, overlay bool) (out []byte, size int64, tm time.Time, localOutPath string, ok bool, err error) {
 		if out, _, size, tm, _, outPath, ok := readEntry(localDir, hexID); ok {
 			return out, size, tm, outPath, true, nil
 		}
@@ -222,8 +298,14 @@ _goCacheProgSource: #"""
 			return nil, 0, time.Time{}, "", false, nil
 		}
 		localOutPath = entryPath(localDir, hexOut, "d")
-		if err := copyOutput(upOutPath, localOutPath, size); err != nil {
-			return nil, 0, time.Time{}, "", false, err
+		if overlay {
+			if err := linkOrCopy(upOutPath, localOutPath, size, false); err != nil {
+				return nil, 0, time.Time{}, "", false, err
+			}
+		} else {
+			if err := copyOutput(upOutPath, localOutPath, size, false); err != nil {
+				return nil, 0, time.Time{}, "", false, err
+			}
 		}
 		if err := writeAtomic(entryPath(localDir, hexID, "a"), raw); err != nil {
 			return nil, 0, time.Time{}, "", false, err
@@ -231,15 +313,15 @@ _goCacheProgSource: #"""
 		return out, size, tm, localOutPath, true, nil
 	}
 
-	func materializeSubkeys(upstreamDir, localDir string, actionID []byte) error {
+	func materializeSubkeys(upstreamDir, localDir string, actionID []byte, overlay bool) error {
 		for _, desc := range []string{"stdout", "link-stdout", "_cgo_install.h"} {
 			sk := hex.EncodeToString(subkey(actionID, desc))
-			if _, _, _, _, _, err := materializeOne(upstreamDir, localDir, sk); err != nil {
+			if _, _, _, _, _, err := materializeOne(upstreamDir, localDir, sk, overlay); err != nil {
 				return err
 			}
 		}
 		sfKey := hex.EncodeToString(subkey(actionID, "srcfiles"))
-		_, _, _, sfPath, ok, err := materializeOne(upstreamDir, localDir, sfKey)
+		_, _, _, sfPath, ok, err := materializeOne(upstreamDir, localDir, sfKey, overlay)
 		if err != nil || !ok {
 			return err
 		}
@@ -250,7 +332,7 @@ _goCacheProgSource: #"""
 		for name := range strings.SplitSeq(string(list), "\n") {
 			if name != "" && !strings.HasPrefix(name, "./") {
 				sk := hex.EncodeToString(subkey(actionID, name))
-				if _, _, _, _, _, err := materializeOne(upstreamDir, localDir, sk); err != nil {
+				if _, _, _, _, _, err := materializeOne(upstreamDir, localDir, sk, overlay); err != nil {
 					return err
 				}
 			}
@@ -271,19 +353,95 @@ _goCacheProgSource: #"""
 		return outPath, nil
 	}
 
+	func acquireOverlayLock(localDir, token string) (string, error) {
+		lockPath := filepath.Join(localDir, ".overlay.lock")
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			f, err := os.CreateTemp(localDir, ".lock-*")
+			if err != nil {
+				return "", err
+			}
+			tmp := f.Name()
+			_, wErr := f.WriteString(token)
+			if cErr := f.Close(); wErr == nil {
+				wErr = cErr
+			}
+			if wErr != nil {
+				os.Remove(tmp)
+				return "", wErr
+			}
+			linkErr := os.Link(tmp, lockPath)
+			_ = os.Remove(tmp)
+			if linkErr == nil {
+				return lockPath, nil
+			}
+			if !errors.Is(linkErr, os.ErrExist) {
+				return "", linkErr
+			}
+			if data, rErr := os.ReadFile(lockPath); rErr == nil {
+				holder := strings.TrimSpace(string(data))
+				if holder == "" || holder != token {
+					_ = os.Remove(lockPath)
+					continue
+				}
+			}
+			if time.Now().After(deadline) {
+				return "", fmt.Errorf("timeout acquiring overlay lock %s", lockPath)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	func withOverlayLock(localDir, token string, fn func() error) error {
+		lockPath, err := acquireOverlayLock(localDir, token)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(lockPath)
+		return fn()
+	}
+
 	func main() {
+		overlay := flag.Bool("overlay", false, "hardlink active closure into GOCACHE and pre-seed upstreamDir")
+		flag.Parse()
+
 		localDir := os.Getenv("GOCACHE")
 		if localDir == "" || localDir == "off" {
 			fmt.Fprintln(os.Stderr, "gocacheprog: GOCACHE must be set")
 			os.Exit(1)
 		}
 		upstreamDir := "\#(_buildCacheMount.target)"
-		if len(os.Args) > 1 && os.Args[1] != "" {
-			upstreamDir = os.Args[1]
+		if flag.NArg() > 0 && flag.Arg(0) != "" {
+			upstreamDir = flag.Arg(0)
 		}
 		if err := initCacheDir(upstreamDir, false); err != nil {
 			fmt.Fprintf(os.Stderr, "gocacheprog: init upstream %s: %v\n", upstreamDir, err)
 			os.Exit(1)
+		}
+		if err := os.MkdirAll(localDir, 0o777); err != nil {
+			fmt.Fprintf(os.Stderr, "gocacheprog: mkdir local %s: %v\n", localDir, err)
+			os.Exit(1)
+		}
+		if *overlay {
+			if token := os.Getenv("BAYT_CACHE_OVERLAY_TOKEN"); token != "" {
+				err := withOverlayLock(localDir, token, func() error {
+					tokPath := filepath.Join(localDir, ".overlay.token")
+					if data, err := os.ReadFile(tokPath); err == nil && strings.TrimSpace(string(data)) == token {
+						return nil
+					}
+					if err := preseedAndReset(localDir, upstreamDir); err != nil {
+						return err
+					}
+					if err := initCacheDir(localDir, true); err != nil {
+						return err
+					}
+					return writeAtomic(tokPath, []byte(token+"\n"))
+				})
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "gocacheprog: preseed %s -> %s: %v\n", localDir, upstreamDir, err)
+					os.Exit(1)
+				}
+			}
 		}
 		if err := initCacheDir(localDir, true); err != nil {
 			fmt.Fprintf(os.Stderr, "gocacheprog: init local %s: %v\n", localDir, err)
@@ -316,13 +474,13 @@ _goCacheProgSource: #"""
 			switch req.Command {
 			case "get":
 				hexID := hex.EncodeToString(req.ActionID)
-				out, size, tm, localOutPath, ok, err := materializeOne(upstreamDir, localDir, hexID)
+				out, size, tm, localOutPath, ok, err := materializeOne(upstreamDir, localDir, hexID, *overlay)
 				if err != nil {
 					send(response{ID: req.ID, Err: err.Error()})
 					continue
 				}
 				if ok {
-					if err := materializeSubkeys(upstreamDir, localDir, req.ActionID); err != nil {
+					if err := materializeSubkeys(upstreamDir, localDir, req.ActionID, *overlay); err != nil {
 						send(response{ID: req.ID, Err: err.Error()})
 						continue
 					}
@@ -350,10 +508,24 @@ _goCacheProgSource: #"""
 					send(response{ID: req.ID, Err: err.Error()})
 					continue
 				}
-				localOutPath, err := storeEntry(localDir, hexID, hexOut, raw, body)
-				if err != nil {
-					send(response{ID: req.ID, Err: err.Error()})
-					continue
+				var localOutPath string
+				if *overlay {
+					localOutPath = entryPath(localDir, hexOut, "d")
+					if err := linkOrCopy(entryPath(upstreamDir, hexOut, "d"), localOutPath, req.BodySize, false); err != nil {
+						send(response{ID: req.ID, Err: err.Error()})
+						continue
+					}
+					if err := writeAtomic(entryPath(localDir, hexID, "a"), raw); err != nil {
+						send(response{ID: req.ID, Err: err.Error()})
+						continue
+					}
+				} else {
+					var err error
+					localOutPath, err = storeEntry(localDir, hexID, hexOut, raw, body)
+					if err != nil {
+						send(response{ID: req.ID, Err: err.Error()})
+						continue
+					}
 				}
 				send(response{ID: req.ID, DiskPath: localOutPath})
 
@@ -368,32 +540,45 @@ _goCacheProgSource: #"""
 	}
 	"""#
 
-_goBuildCachePreambleLine: #"""
-	RUN <<'GOCACHEPROG'
-	set -eu
-	mkdir -p /root/.config/go "$PWD/\#(buildCacheDir)"
-	printf '*\n' > "$PWD/\#(buildCacheDir)/.gitignore"
-	printf 'GOCACHE=%s/\#(buildCacheDir)\nGOCACHEPROG=/root/.config/go/gocacheprog\n' "$PWD" >> /root/.config/go/env
-	cat <<'EOF' > /root/.config/go/go.mod
-	module gocacheprog
+_goCacheProgPreamble: {
+	bootstrapGocache: string
+	execPrefix:       *"" | string
+	line:             #"""
+		RUN <<'GOCACHEPROG'
+		set -eu
+		mkdir -p /root/.config/go "$PWD/\#(buildCacheDir)"
+		printf '*\n' > "$PWD/\#(buildCacheDir)/.gitignore"
+		printf 'GOCACHE=%s/\#(buildCacheDir)\nGOCACHEPROG=/root/.config/go/gocacheprog\n' "$PWD" >> /root/.config/go/env
+		cat <<'EOF' > /root/.config/go/go.mod
+		module gocacheprog
 
-	go 1.24
-	EOF
-	cat <<'EOF' > /root/.config/go/gocacheprog.go
-	\#(_goCacheProgSource)
-	EOF
-	cat <<'EOF' > /root/.config/go/gocacheprog
-	#!/bin/sh
-	set -eu
-	if [ ! -x /root/.config/go/gocacheprog.bin ]; then
-		(unset GOOS GOARCH GOARM GOAMD64 GO386 GOARM64 && cd /root/.config/go && GOENV=off CGO_ENABLED=0 GOCACHE=\#(_buildCacheMount.target) GOCACHEPROG= GOFLAGS= GOWORK=off go build -o "/root/.config/go/gocacheprog.bin.$$" gocacheprog.go)
-		mv -f "/root/.config/go/gocacheprog.bin.$$" /root/.config/go/gocacheprog.bin
-	fi
-	exec /root/.config/go/gocacheprog.bin "$@"
-	EOF
-	chmod +x /root/.config/go/gocacheprog
-	GOCACHEPROG
-	"""#
+		go 1.24
+		EOF
+		cat <<'EOF' > /root/.config/go/gocacheprog.go
+		\#(_goCacheProgSource)
+		EOF
+		cat <<'EOF' > /root/.config/go/gocacheprog
+		#!/bin/sh
+		set -eu
+		if [ ! -x /root/.config/go/gocacheprog.bin ]; then
+			(unset GOOS GOARCH GOARM GOAMD64 GO386 GOARM64 && cd /root/.config/go && GOENV=off CGO_ENABLED=0 GOCACHE=\#(bootstrapGocache) GOCACHEPROG= GOFLAGS= GOWORK=off go build -o "/root/.config/go/gocacheprog.bin.$$" gocacheprog.go)
+			mv -f "/root/.config/go/gocacheprog.bin.$$" /root/.config/go/gocacheprog.bin
+		fi
+		exec /root/.config/go/gocacheprog.bin \#(execPrefix)"$@"
+		EOF
+		chmod +x /root/.config/go/gocacheprog
+		GOCACHEPROG
+		"""#
+}
+
+_goBuildCachePreambleLine: (_goCacheProgPreamble & {
+	bootstrapGocache: _buildCacheMount.target
+}).line
+
+_goOverlayPreambleLine: (_goCacheProgPreamble & {
+	bootstrapGocache: _buildCacheMount.target
+	execPrefix:       "-overlay "
+}).line
 
 _goBuildCacheEpilogueLine: "RUN sed -i '/^GOCACHEPROG=/d' /root/.config/go/env && rm -f /root/.config/go/gocacheprog /root/.config/go/gocacheprog.bin /root/.config/go/gocacheprog.go /root/.config/go/go.mod"
 
@@ -420,6 +605,29 @@ bakeBuildCache: {
 	}
 }
 
+_cacheOverlayCore: {
+	state: {
+		globs: ["\(buildCacheDir)/[0-9a-f][0-9a-f]/*"]
+		cache: true
+	}
+	dockerfile: {
+		mounts: [_overlayActiveMount]
+		defaultPreamble: "go-buildcache": {
+			priority: 1
+			line:     _goOverlayPreambleLine
+		}
+		epilogue: *[_goBuildCacheEpilogueLine] | [...string]
+	}
+}
+
+// cacheOverlay — opt-in shared-mount + cache.nu overlay for GOCACHE. Keeps
+// `/root/.cache/go-build` on the shared BuildKit cache mount and `.gobuildcache`
+// on a target-locked cache mount (0 bytes in OCI layers) while projecting only
+// the active build's closure into `[0-9a-f][0-9a-f]/*` so `cache.nu` syncs
+// active entries to CAS and downstream `FROM :build` runtime containers can
+// restore them.
+cacheOverlay: _cacheOverlayCore
+
 // modDownload — the root module's closure as a real image layer (the
 // `deps` target), reachable by runtime containers and cold builders.
 // Rides the setup chain, so monorepo-wide setup churn re-keys it; the
@@ -436,17 +644,24 @@ modDownload: _twoPhase & {
 	outs: globs:                 ["\(depsDir)/**/*"]
 }
 
-// #build — `go build`, with optional `bakeBuildCache` (OCI-layer GOCACHE).
-// Manifests are compile inputs, so they key this stage directly; the closure
-// itself arrives from the `:deps:outs` view. Excludes `**/*_test.go` by
-// default so test-only edits do not invalidate build; `**/testdata/**` stays
-// included because production packages may import fixtures from testdata.
+// #build — `go build`, with optional `bakeBuildCache` (OCI-layer GOCACHE) or
+// `cacheOverlay` (shared-mount + cache.nu active-closure projection). Manifests
+// are compile inputs, so they key this stage directly; the closure itself
+// arrives from the `:deps:outs` view. Excludes `**/*_test.go` by default so
+// test-only edits do not invalidate build; `**/testdata/**` stays included
+// because production packages may import fixtures from testdata.
 _bakeBuildCache: bakeBuildCache
+_cacheOverlay:   _cacheOverlayCore
 
 #build: {
 	let _bake = bakeBuildCache
+	let _overlay = cacheOverlay
 	bakeBuildCache: *false | bool
+	cacheOverlay:   *false | bool
 	out: {
+		if _bake && _overlay {
+			_conflict: error("Go.#build: bakeBuildCache and cacheOverlay are mutually exclusive")
+		}
 		// go compiles more than .go: a package can implement a go declaration in
 		// assembly, and a cgo package carries c and h beside it. Leaving them out
 		// builds on a host that has them on disk while keying the target without
@@ -487,6 +702,9 @@ _bakeBuildCache: bakeBuildCache
 		}
 		if _bake {
 			_bakeBuildCache
+		}
+		if _overlay {
+			_cacheOverlay
 		}
 		...
 	}

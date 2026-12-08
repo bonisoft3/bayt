@@ -197,19 +197,13 @@ def get-root-index [indexes: record, root: string, fallback: record = {}]: nothi
   }
 }
 
-def compute-fingerprint-pure [
+def expand-src-group [
   paths: list<string>
   excludes: list<string>
-  docker: bool = false
-  root: string = "."
-  project: string = "."
-  dep_hashes: list<string> = []
-  index: record = {}
-  trees: record = {}            # scope -> enumeration, built once per invocation
-  seen: list<string> = []       # path-tool trees already on the chain above
-  indexes: record = {}          # root -> stat index, shared across closures and path tools
-  dirty: record = {}            # root -> newly hashed stat entries awaiting top-level flush
-]: nothing -> record {
+  root: string
+  project: string
+  trees: record
+]: nothing -> list<string> {
   let gpaths = $paths
   let globs = ($gpaths | where { |p| is-glob $p })
   let plain = ($gpaths | where { |p| not (is-glob $p) })
@@ -254,7 +248,27 @@ def compute-fingerprint-pure [
     if ($exres | is-empty) { $after_inc } else { $after_inc | where { |p| not ($p =~ $exres) } }
   }
 
-  let files = (($matched ++ $present_literals) | sort | uniq)
+  ($matched ++ $present_literals)
+}
+
+def compute-fingerprint-pure [
+  paths: list<string>
+  excludes: list<string>
+  docker: bool = false
+  root: string = "."
+  project: string = "."
+  dep_hashes: list<string> = []
+  index: record = {}
+  trees: record = {}            # scope -> enumeration, built once per invocation
+  seen: list<string> = []       # path-tool trees already on the chain above
+  indexes: record = {}          # root -> stat index, shared across closures and path tools
+  dirty: record = {}            # root -> newly hashed stat entries awaiting top-level flush
+  src_groups: list<record> = [] # optional per-command {paths, excludes} groups unioned independently
+]: nothing -> record {
+  let root_exp = ($root | path expand)
+  let proj_exp = ($project | path expand)
+  let groups = if ($src_groups | is-empty) { [{paths: $paths, excludes: $excludes}] } else { $src_groups }
+  let files = ($groups | each { |g| expand-src-group $g.paths $g.excludes $root $project $trees } | flatten | sort | uniq)
   if ($files | is-empty) {
     error make { msg: $"fingerprint: no files found for: ($paths | str join ' ')" }
   }
@@ -613,7 +627,7 @@ export def closure-hash-try [
   }
   let ctx = $ctx_res.ctx
   let tail = (try {
-    let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ $r.invocation) {} $root_trees [] $ctx.indexes $ctx.dirty)
+    let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ $r.invocation) {} $root_trees [] $ctx.indexes $ctx.dirty ($r.src_groups? | default []))
     {ok: true, own: $own}
   } catch { |err|
     {ok: false, err: ($err.rendered? | default $err.msg)}
@@ -681,7 +695,7 @@ export def manifest-fingerprint [r: record, docker: bool = false, all_cmds: bool
   if not $dr.ok { error make { msg: $dr.err } }
   let root_trees = (($dr.trees_by_root | get $root_cp).trees)
   let ctx = (context-hashes ($r.contexts? | default []) $docker $root_exp {} $root_trees $dr.indexes $dr.dirty)
-  let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ ($r.invocation? | default [])) {} $root_trees [] $ctx.indexes $ctx.dirty)
+  let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ ($r.invocation? | default [])) {} $root_trees [] $ctx.indexes $ctx.dirty ($r.src_groups? | default []))
   flush-indexes $own.dirty
   $own
 }
@@ -856,15 +870,28 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
       | where { |i| $i != null and (not ($i | str contains ":")) and (($root | path join $i) | path type) == "dir" }
   } else { [] })
 
+  let manifest_loc = (($manifest | path dirname | path expand) | path join ($manifest | path basename))
+  let manifest_rel = ($manifest_loc | path relative-to $project)
+  let manifest_path = if $nu.os-info.name == "windows" { $manifest_rel | str replace -a '\' '/' } else { $manifest_rel }
   let scope = if ($cmd | is-empty) {
-    # Target-level and image-level scope both union the target's own srcs AND
-    # every cmd's srcs: a target whose srcs live under cmds (such as
-    # `mise.install` on `setup`) or a multi-cmd wrapper stamp must observe all
-    # of its cmds' inputs.
+    # Target-level and image-level scope union each cmd's independently filtered
+    # srcs (preserving per-cmd excludes so an exclude on cmd A never masks
+    # inputs of cmd B), plus the manifest file itself.
+    let groups = (if ($m.cmds | is-empty) {
+      [{paths: ([$manifest_path] ++ $m.srcs.globs), excludes: $m.srcs.exclude}]
+    } else {
+      [{paths: [$manifest_path], excludes: []}] ++ ($m.cmds | each { |c|
+        {
+          paths:    ($m.srcs.globs ++ $c.srcs.globs | uniq)
+          excludes: ($m.srcs.exclude ++ $c.srcs.exclude | uniq)
+        }
+      })
+    })
     {
       stamp_name: $m.name
       srcs:       ($m.srcs.globs   ++ ($m.cmds | each { |c| $c.srcs.globs }   | flatten) | uniq)
       excludes:   ($m.srcs.exclude ++ ($m.cmds | each { |c| $c.srcs.exclude } | flatten) | uniq)
+      src_groups: $groups
     }
   } else {
     let entry = ($m.cmds | where name == $cmd | first)
@@ -875,11 +902,9 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
       stamp_name: $"($m.name).($cmd)"
       srcs:       $entry.srcs.globs
       excludes:   $entry.srcs.exclude
+      src_groups: [{paths: ([$manifest_path] ++ $entry.srcs.globs), excludes: $entry.srcs.exclude}]
     }
   }
-  let manifest_loc = (($manifest | path dirname | path expand) | path join ($manifest | path basename))
-  let manifest_rel = ($manifest_loc | path relative-to $project)
-  let manifest_path = if $nu.os-info.name == "windows" { $manifest_rel | str replace -a '\' '/' } else { $manifest_rel }
   let invocation = if $all_cmds or ($view | is-not-empty) { [] } else {
     let selected = ($env.BAYT_INVOCATION? | default '{}' | from json)
     if ($selected.manifest? | default "") in [($manifest | path expand) $manifest_loc] {
@@ -888,22 +913,24 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
   }
   {
     invocation: $invocation
-    stamp:    $".task/bayt/($scope.stamp_name).hash"
+    stamp:      $".task/bayt/($scope.stamp_name).hash"
     # Ignore rules compose from the repo root down, and `up` is already the hop
     # count to it. Without this the project's own .gitignore would be the only
     # one applied, and the root's `**/.task/`, `dist` and friends would be missed.
-    root:     $root
-    project:  $project
+    root:       $root
+    project:    $project
     # Project-relative, so the spelling a caller used cannot change the hash:
     # the srcs walk finds this same file, and two spellings of it would survive
     # dedup and get hashed twice.
-    paths:    ([$manifest_path] ++ $scope.srcs)
-    deps:     $dep_nodes
-    contexts: $contexts
-    excludes: $scope.excludes
-    # state entries gate presence like outs but are never CAS payload —
-    # cache.nu reads m.outs.globs directly and never sees them.
-    outs:     ($m.outs.globs ++ $m.state.globs)
+    paths:      ([$manifest_path] ++ $scope.srcs)
+    deps:       $dep_nodes
+    contexts:   $contexts
+    excludes:   $scope.excludes
+    src_groups: $scope.src_groups
+    # state entries gate presence like outs when state.cache is false, and
+    # never enter :outs. Mounted cache overlays (state.cache == true) are
+    # unmounted at container runtime and must not fail status:.
+    outs:       ($m.outs.globs ++ (if ($m.state?.cache? | default false) { [] } else { $m.state?.globs? | default [] }))
   }
 }
 
@@ -919,12 +946,21 @@ def merge-inputs [
   stamp_file: string
   all_cmds: bool = false
 ]: nothing -> record {
+  let cli_ex = (parse-list $exclude)
   let m = if ($manifest | is-empty) {
     # No manifest: positional paths are relative to the cwd and nothing above it
     # is in scope, so the cwd is the root.
-    {paths: [], excludes: [], outs: [], deps: [], contexts: [], root: ("." | path expand), project: ("." | path expand)}
+    {paths: [], excludes: [], src_groups: [], outs: [], deps: [], contexts: [], root: ("." | path expand), project: ("." | path expand)}
   } else {
     resolve-manifest $manifest $cmd "" $all_cmds
+  }
+  let base_groups = ($m.src_groups? | default [] | each { |g|
+    {paths: $g.paths, excludes: (($g.excludes ++ $cli_ex) | uniq)}
+  })
+  let merged_groups = if ($base_groups | is-empty) or ($paths | is-empty) {
+    $base_groups
+  } else {
+    $base_groups ++ [{paths: $paths, excludes: $cli_ex}]
   }
   {
     stamp_file: $stamp_file
@@ -934,7 +970,8 @@ def merge-inputs [
     contexts:   $m.contexts
     invocation: ($m.invocation? | default [])
     paths:      (($m.paths ++ $paths) | uniq)
-    excludes:   (($m.excludes ++ (parse-list $exclude)) | uniq)
+    excludes:   (($m.excludes ++ $cli_ex) | uniq)
+    src_groups: $merged_groups
     outs:       (($m.outs ++ (parse-list $outs)) | uniq)
   }
 }

@@ -331,13 +331,13 @@ import (
 						// here too would start them a second time, in
 						// parallel with the cmd chain.
 						deps: [_last]
+						if len(t.env) > 0 {env: t.env}
 						if t.taskfile.incremental {
-							// Wrapper writes the target-level stamp (full
-							// union of all srcs). Cross-project consumers
-							// read this. The defer block runs only when
-							// every per-cmd task succeeded, so the target
-							// stamp accurately reflects "all cmds passed."
+							// Publish target-wide snapshot before stamping so incremental reruns
+							// that skip an up-to-date final cmd still write the new target key.
+							// defer runs only when all per-cmd tasks succeeded.
 							cmds: [
+								"\(_baytPath) cache publish --manifest '{{.TASKFILE_DIR}}/bayt.\(t.name).json'",
 								{defer: "{{if not .EXIT_CODE}}\((_fingerprint & {"t": t, mode: "stamp"}).out){{end}}"},
 							]
 						}

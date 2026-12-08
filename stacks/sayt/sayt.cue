@@ -163,7 +163,7 @@ launch: {
 // keys accumulate under unification so a stack-level default would
 // be unremovable by consumers. Projects that need build-time
 // secrets declare them explicitly per-target.
-integrate: {
+integrate: bayt.cache.defaultNone & {
 	deps:     *[":build"] | [...string]
 	taskfile: {}
 	compose:  {up: true, manual: true}
@@ -471,11 +471,17 @@ gradle: bayt.#project & {
 // (Go.modDownload) as a layer on the setup chain. Setup churn re-keys
 // the layer, and that's fine: the re-run hits the warm cache mount.
 // `bakeBuildCache` opts `build` into materializing GOCACHE into
-// `.gobuildcache` (OCI layer).
+// `.gobuildcache` (OCI layer); `cacheOverlay` opts `build` into the
+// shared-mount + cache.nu active-closure overlay (0 bytes in OCI layer).
 #go: {
 	let _bake = bakeBuildCache
+	let _overlay = cacheOverlay
 	bakeBuildCache: *false | bool
+	cacheOverlay:   *false | bool
 	out: bayt.#project & {
+		if _bake && _overlay {
+			_conflict: error("sayt.#go: bakeBuildCache and cacheOverlay are mutually exclusive")
+		}
 		activate: *"mise x --" | string
 		targets: {
 			"setup": *(Mise.install & {
@@ -495,7 +501,7 @@ gradle: bayt.#project & {
 			// fragment's. The `:outs` view COPYs the closure without a task
 			// edge: in-container chains must not re-run the download, and on
 			// the host go's native auto-download fills .gomodcache.
-			"build": *(build & Mise.exec & (Go.#build & {"bakeBuildCache": _bake}).out & bayt.incremental & {
+			"build": *(build & Mise.exec & (Go.#build & {"bakeBuildCache": _bake, "cacheOverlay": _overlay}).out & bayt.incremental & {
 				dockerfile: from: ref: ":setup"
 			}) | null
 			"test":   *(test & Mise.exec & Go.test) | null

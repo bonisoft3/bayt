@@ -271,9 +271,53 @@ _copyParents: {
 	// the naming convention for user targets. Empty-srcs targets emit
 	// no _srcs image (a zero-COPY scratch is useless); same for empty
 	// outs.
-	_srcsEmit: {for n, t in _emit if t.emitsSrcs {"\(n)_srcs": t}}
-	_outsEmit: {for n, t in _emit if len(t.outs.globs) > 0 {"\(n)_outs": t}}
-	_baytEmit: {for n, t in _emit {"\(n)_bayt": t}}
+	_dockerfileEmit: {for n, t in _emit if [if t.buildless != _|_ {!t.buildless}, true][0] {(n): t}}
+
+	// Build-less compose-image services (e.g. `dockerfile.from == null` + `compose.image`)
+	// keep runtime `depends_on` edges, never Bake `additional_contexts`.
+	_buildlessSvcs: {
+		for n, t in _manifest.files if t.buildless != _|_ if t.buildless {
+			((_svcName & {pn: _project.name, tn: n}).out): true
+		}
+		for _, f in _depManifests if f.buildless != _|_ if f.buildless {
+			((_svcName & {pn: f.project, tn: f.name}).out): true
+		}
+	}
+	_buildlessImages: {
+		for n, t in _manifest.files if t.buildless != _|_ if t.buildless if t.compose != _|_ if t.compose.image != _|_ {
+			((_svcName & {pn: _project.name, tn: n}).out): t.compose.image
+		}
+		for _, f in _depManifests if f.buildless != _|_ if f.buildless if f.compose != _|_ if f.compose.image != _|_ {
+			((_svcName & {pn: f.project, tn: f.name}).out): f.compose.image
+		}
+	}
+	_buildlessRtEdges: {
+		for n, t in _manifest.files if t.buildless != _|_ if t.buildless if t.compose != _|_ {
+			((_svcName & {pn: _project.name, tn: n}).out): [for k, _ in t.compose.depends_on {k}]
+		}
+		for _, f in _depManifests if f.buildless != _|_ if f.buildless if f.compose != _|_ {
+			((_svcName & {pn: f.project, tn: f.name}).out): [for k, _ in f.compose.depends_on {k}]
+		}
+	}
+	_bKeys: [for bk, _ in _buildlessRtEdges {bk}]
+	_resolveRuntimeDeps: {
+		in: {[string]: _}
+		let _in = in
+		_steps: [
+			{for k, _ in _in {(k): true}},
+			for i, _ in _bKeys {
+				{
+					for k, _ in _steps[i] {(k): true}
+					for k, _ in _steps[i] if _buildlessRtEdges[k] != _|_ for d in _buildlessRtEdges[k] {(d): true}
+				}
+			},
+		]
+		out: [for k, _ in _steps[len(_bKeys)] if _buildlessSvcs[k] == _|_ {k}]
+	}
+
+	_srcsEmit: {for n, t in _dockerfileEmit if t.emitsSrcs {"\(n)_srcs": t}}
+	_outsEmit: {for n, t in _dockerfileEmit if len(t.outs.globs) > 0 {"\(n)_outs": t}}
+	_baytEmit: {for n, t in _dockerfileEmit {"\(n)_bayt": t}}
 
 	// Depth of project.dir so we can walk back to the monorepo root from
 	// inside .bayt/ for cross-project include paths. `.bayt/` depth =
@@ -296,7 +340,7 @@ _copyParents: {
 	// `_emit[d.name] != _|_` would drop any synthetic ref because
 	// synthetics aren't in `_emit`.
 	_allEmit: {
-		for n, _ in _emit {(n): true}
+		for n, _ in _dockerfileEmit {(n): true}
 		for n, _ in _srcsEmit {(n): true}
 		for n, _ in _outsEmit {(n): true}
 		for n, _ in _baytEmit {(n): true}
@@ -1077,8 +1121,8 @@ _copyParents: {
 		for r, f in _depManifests if f.emitsSrcs != _|_ if f.emitsSrcs {(r): true}
 	}
 	_depsWithDockerfile: {
-		for n, f in _manifest.files if f.dockerfile != _|_ {(n): true}
-		for r, f in _depManifests if f.dockerfile != _|_ {(r): true}
+		for n, f in _manifest.files if f.dockerfile != _|_ if [if f.buildless != _|_ {!f.buildless}, true][0] {(n): true}
+		for r, f in _depManifests if f.dockerfile != _|_ if [if f.buildless != _|_ {!f.buildless}, true][0] {(r): true}
 	}
 
 	// A target's `_srcs`-bearing chained deps: same filter feeds the
@@ -1261,7 +1305,7 @@ _copyParents: {
 			][0]
 			let _ok = [
 				if _isSynth {true},
-				if d.dir == _project.dir {_allEmit[d.name] != _|_},
+				if d.dir == _project.dir {_dockerfileEmit[d.name] != _|_},
 				_depsWithDockerfile[(_depKey & {"d": d}).out] != _|_,
 			][0]
 			if _ok {"\(d.project)-\(_p)_bayt"},
@@ -1299,7 +1343,7 @@ _copyParents: {
 	// concatenation is valid only because no `# syntax=` line is
 	// emitted (see above) — don't add one.
 	dockerfiles: {
-		for n, t in _emit {
+		for n, t in _dockerfileEmit {
 			(n): (_renderDockerfile & {"t": t}).out +
 				[if t.emitsSrcs {"\n" + (_renderSyntheticSrcs & {"t": t}).out}, ""][0] +
 				[if len(t.outs.globs) > 0 {"\n" + (_renderSyntheticOuts & {"t": t}).out}, ""][0] +
@@ -1360,154 +1404,239 @@ _copyParents: {
 			][0]
 			let _tags = [_image, for x in ["bayt-\(svc):latest"] if _local {x}]
 
+			let _buildless = [if t.buildless != _|_ {t.buildless}, false][0]
+
 			// Build block: context is one up from .bayt/ (= project root)
 			// so `COPY src/...` in the Dockerfile reaches real files.
-			build: {
-				context:    ".."
-				dockerfile: ".bayt/Dockerfile.\(n)"
-				target:     n
-				tags:       _tags
+			// Omitted for build-less image-only services (`dockerfile.from == null`
+			// + `compose.image` set, no Dockerfile body).
+			if !_buildless {
+				build: {
+					context:    ".."
+					dockerfile: ".bayt/Dockerfile.\(n)"
+					target:     n
+					tags:       _tags
 
-				// A target's own build args (compose.build.args) beside the
-				// frontend pin, which they cannot replace.
-				if _argDir {args: BAYT_DIR: _project.imageDir}
-				args: {
-					BUILDKIT_SYNTAX: #buildkitSyntax
-					if t.compose != _|_ if t.compose.build != _|_ if t.compose.build.args != _|_ {t.compose.build.args}
-				}
+					// A target's own build args (compose.build.args) beside the
+					// frontend pin, which they cannot replace.
+					if _argDir {args: BAYT_DIR: _project.imageDir}
+					args: {
+						BUILDKIT_SYNTAX: #buildkitSyntax
+						if t.compose != _|_ if t.compose.build != _|_ if t.compose.build.args != _|_ {t.compose.build.args}
+					}
 
-				// Dep services become additional build contexts so the
-				// Dockerfile can `COPY --from=<svc>`. Same-project deps
-				// use direct chainedDeps (only the next stage hop is
-				// physically wired); cross-project deps use the transitive
-				// set so an incremental build that chains through a
-				// same-project setup into a workspace-root setup carries
-				// the workspace-root context too. Same-project gating on
-				// _emit; cross-project assumes the federated compose
-				// graph supplies the dep service via the includes derived
-				// from _m.projectManifest.crossProjectDirs at the root.
-				// Same dedup as _depCopies: drop entries the FROM-chained
-				// upstream already provides. Keeps additional_contexts
-				// flat — the recursive `service:X` resolution that fills
-				// the gRPC frontend message only fires for entries we
-				// actually emit, so dropping these directly shrinks the
-				// payload (and lets us keep cross-project FROM-chains
-				// without overflowing 4 MB).
-				let _inheritedKeys = (_inheritedDepKeysFn & {"t": t}).out
-				let _depEntries = [
-					for d in (_targetDeps & {"t": t}).out
-					let _edge = (_depEdge & {"d": d})
-					if !list.Contains(_inheritedKeys, "\(d.project)-\(d.name)")
-					if _edge.copy {
-						_edge.ctxSvc
-					},
-				]
+					// Dep services become additional build contexts so the
+					// Dockerfile can `COPY --from=<svc>`. Same-project deps
+					// use direct chainedDeps (only the next stage hop is
+					// physically wired); cross-project deps use the transitive
+					// set so an incremental build that chains through a
+					// same-project setup into a workspace-root setup carries
+					// the workspace-root context too. Same-project gating on
+					// _emit; cross-project assumes the federated compose
+					// graph supplies the dep service via the includes derived
+					// from _m.projectManifest.crossProjectDirs at the root.
+					// Same dedup as _depCopies: drop entries the FROM-chained
+					// upstream already provides. Keeps additional_contexts
+					// flat — the recursive `service:X` resolution that fills
+					// the gRPC frontend message only fires for entries we
+					// actually emit, so dropping these directly shrinks the
+					// payload (and lets us keep cross-project FROM-chains
+					// without overflowing 4 MB).
+					let _inheritedKeys = (_inheritedDepKeysFn & {"t": t}).out
+					let _depEntries = [
+						for d in (_targetDeps & {"t": t}).out
+						let _edge = (_depEdge & {"d": d})
+						if !list.Contains(_inheritedKeys, "\(d.project)-\(d.name)")
+						if _edge.copy {
+							_edge.ctxSvc
+						},
+					]
 
-				// from-ref: present a single additional_contexts entry so
-				// the Dockerfile can FROM the named alias. Keeps every
-				// FROM source uniform (image / sibling stage / bake target
-				// / ...) without forcing the user to remember which
-				// schemes need additional_contexts and which don't.
-				// `from: null` (scratch) skips the entry entirely —
-				// Docker's parser handles `FROM scratch` directly.
-				// `bayt`: when a stage needs bayt's runtime tree (any
-				// incremental target, sayt.inject stages, or
-				// dockerfile.baytRuntime: true), the consumer's COPY
-				// `--from=bayt . /monorepo/plugins/bayt/runtime`
-				// pulls only `runtime/*` (the slim self-contained tree
-				// with bayt.nu / cache.nu / fingerprint.nu / nu.toml).
-				// additional_contexts wires it to
-				// `docker-image://<image>`, which generate.nu's
-				// _inject-runtime turns into a relative path under
-				// --runtime and into `${BAYT_RUNTIME:-…}` without.
-				// Auto-mirror compose.runtime.depends_on as additional_contexts:
-				// service:X on the same target. depends_on is the runtime
-				// tree; additional_contexts is the build tree. Docker
-				// compose's COMPOSE_BAKE serializer walks only the build
-				// tree when a service is reached transitively (i.e. when
-				// the requested service depends_on this one). Without the
-				// mirror, this service's depends_on entries appear as
-				// dangling `target:` (empty) refs in the bake JSON for the
-				// transitive case and bake errors with `failed to find
-				// target`. Bake walks additional_contexts transitively,
-				// so mirroring direct depends_on is sufficient — each
-				// service self-extends the chain. Same discipline applies
-				// in hand-maintained compose.yaml.
-				// depends_on is mirrored into additional_contexts so the
-				// inner bake walk builds the runtime stack (transitively —
-				// each service self-extends the chain). Kept on under
-				// images:pull too: a baking phase (dev, or a build phase
-				// with BAYT_COMPOSE_OUTPUT=registry) needs the deps built to
-				// load/push them; the run phase only `compose up`s (no bake),
-				// so the mirror is inert there and it still pulls the deps via
-				// pull_policy=missing.
-				let _runtimeDeps = [
-					if t.compose == _|_ {[]},
-					if t.compose != _|_ {
-						let _mergedDeps = {
-							for k, v in _waits if t.compose.depends_on[k] == _|_ {(k): v}
-							for k, v in t.compose.depends_on {(k): v}
-						}
-						[for k, _ in _mergedDeps {k}]
-					},
-				][0]
+					// from-ref: present a single additional_contexts entry so
+					// the Dockerfile can FROM the named alias. Keeps every
+					// FROM source uniform (image / sibling stage / bake target
+					// / ...) without forcing the user to remember which
+					// schemes need additional_contexts and which don't.
+					// `from: null` (scratch) skips the entry entirely —
+					// Docker's parser handles `FROM scratch` directly.
+					// `bayt`: when a stage needs bayt's runtime tree (any
+					// incremental target, sayt.inject stages, or
+					// dockerfile.baytRuntime: true), the consumer's COPY
+					// `--from=bayt . /monorepo/plugins/bayt/runtime`
+					// pulls only `runtime/*` (the slim self-contained tree
+					// with bayt.nu / cache.nu / fingerprint.nu / nu.toml).
+					// additional_contexts wires it to
+					// `docker-image://<image>`, which generate.nu's
+					// _inject-runtime turns into a relative path under
+					// --runtime and into `${BAYT_RUNTIME:-…}` without.
+					// Auto-mirror compose.runtime.depends_on as additional_contexts:
+					// service:X on the same target. depends_on is the runtime
+					// tree; additional_contexts is the build tree. Docker
+					// compose's COMPOSE_BAKE serializer walks only the build
+					// tree when a service is reached transitively (i.e. when
+					// the requested service depends_on this one). Without the
+					// mirror, this service's depends_on entries appear as
+					// dangling `target:` (empty) refs in the bake JSON for the
+					// transitive case and bake errors with `failed to find
+					// target`. Bake walks additional_contexts transitively,
+					// so mirroring direct depends_on is sufficient — each
+					// service self-extends the chain. Same discipline applies
+					// in hand-maintained compose.yaml.
+					// depends_on is mirrored into additional_contexts so the
+					// inner bake walk builds the runtime stack (transitively —
+					// each service self-extends the chain). Kept on under
+					// images:pull too: a baking phase (dev, or a build phase
+					// with BAYT_COMPOSE_OUTPUT=registry) needs the deps built to
+					// load/push them; the run phase only `compose up`s (no bake),
+					// so the mirror is inert there and it still pulls the deps via
+					// pull_policy=missing.
+					let _runtimeDeps = [
+						if t.compose == _|_ {[]},
+						if t.compose != _|_ {
+							let _mergedDeps = {
+								for k, v in _waits if t.compose.depends_on[k] == _|_ {(k): v}
+								for k, v in t.compose.depends_on {(k): v}
+							}
+							(_resolveRuntimeDeps & {in: _mergedDeps}).out
+						},
+					][0]
 
-				// Preamble copy arms feed the same collector as
-				// `dockerfile.copy`: they render at a different position but
-				// need identical additional_contexts wiring — notably the
-				// `image:` override generate.nu rewrites to a path context
-				// under --runtime. A separate collector would silently drop
-				// a preamble COPY's context entry. Unguarded on purpose: the
-				// manifest always carries the field, and a fallback here
-				// would turn a rename into a silently missing context.
-				let _preambleCopyEntries = t.dockerfile.preambleCopyContexts
-				let _copyContextEntries = list.Concat([
-					[for c in t.dockerfile.copy if c.from != null {c.from}],
-					_preambleCopyEntries,
-				])
-				let _userAddlCtx = [
-					if t.compose == _|_ {{}},
-					if t.compose != _|_ && t.compose.build == _|_ {{}},
-					if t.compose != _|_ && t.compose.build != _|_ {t.compose.build.additional_contexts},
-				][0]
+					// Preamble copy arms feed the same collector as
+					// `dockerfile.copy`: they render at a different position but
+					// need identical additional_contexts wiring — notably the
+					// `image:` override generate.nu rewrites to a path context
+					// under --runtime. A separate collector would silently drop
+					// a preamble COPY's context entry. Unguarded on purpose: the
+					// manifest always carries the field, and a fallback here
+					// would turn a rename into a silently missing context.
+					let _preambleCopyEntries = t.dockerfile.preambleCopyContexts
+					let _copyContextEntries = list.Concat([
+						[for c in t.dockerfile.copy if c.from != null {c.from}],
+						_preambleCopyEntries,
+					])
+					let _userAddlCtx = [
+						if t.compose == _|_ {{}},
+						if t.compose != _|_ && t.compose.build == _|_ {{}},
+						if t.compose != _|_ && t.compose.build != _|_ {t.compose.build.additional_contexts},
+					][0]
 
-				// Ref-arm FROM (`from: ref:`) and ref-arm copy entries
-				// need explicit `service:<qualified-name>` redirects so
-				// bake resolves the alias to the sibling target's compose
-				// service rather than trying to pull it from a registry.
-				// Image-name arm entries (leaf registry images) are
-				// resolved by bake's default registry fetch — no entry
-				// needed unless the user wants to override the source,
-				// which they do via compose.build.additional_contexts
-				// directly (picked up below as _userAddlCtx).
-				let _selfFromIsRef = t.dockerfile.from != null && t.dockerfile.from.ref != _|_
-				let _copyRefEntries = [for f in _copyContextEntries if f.ref != _|_ {f}]
+					// Ref-arm FROM (`from: ref:`) and ref-arm copy entries
+					// need explicit `service:<qualified-name>` redirects so
+					// bake resolves the alias to the sibling target's compose
+					// service rather than trying to pull it from a registry.
+					// Image-name arm entries (leaf registry images) are
+					// resolved by bake's default registry fetch — no entry
+					// needed unless the user wants to override the source,
+					// which they do via compose.build.additional_contexts
+					// directly (picked up below as _userAddlCtx).
+					let _selfFromIsRef = t.dockerfile.from != null && t.dockerfile.from.ref != _|_
+					let _copyRefEntries = [for f in _copyContextEntries if f.ref != _|_ {f}]
 
-				// Image-based copy.from entries (e.g. bayt-runtime / `bayt`
-				// from capabilities.incremental + sayt.inject) wire the
-				// `bayt: docker-image://…` additional_contexts entry that
-				// generate.nu rewrites to a relative path under
-				// --runtime (monorepo-dev mode).
-				let _copyImageEntries = [for f in _copyContextEntries if f.image != _|_ if f.ref == _|_ {f}]
-				if t.dockerfile.incremental || len(_depEntries) > 0 || _selfFromIsRef || len(_runtimeDeps) > 0 || len(_copyRefEntries) > 0 || len(_copyImageEntries) > 0 || len(_userAddlCtx) > 0 {
-					additional_contexts: {
-						for e in _depEntries {
-							(e): "service:\(e)"
+					// Image-based copy.from entries (e.g. bayt-runtime / `bayt`
+					// from capabilities.incremental + sayt.inject) wire the
+					// `bayt: docker-image://…` additional_contexts entry that
+					// generate.nu rewrites to a relative path under
+					// --runtime (monorepo-dev mode).
+					let _copyImageEntries = [for f in _copyContextEntries if f.image != _|_ if f.ref == _|_ {f}]
+					if t.dockerfile.incremental || len(_depEntries) > 0 || _selfFromIsRef || len(_runtimeDeps) > 0 || len(_copyRefEntries) > 0 || len(_copyImageEntries) > 0 || len(_userAddlCtx) > 0 {
+						additional_contexts: {
+							for e in _depEntries {
+								(e): "service:\(e)"
+							}
+							for f in _copyImageEntries {
+								(f.name): "docker-image://\(f.image)"
+							}
+							if _selfFromIsRef {
+								(t.dockerfile.from.name): [
+									if _buildlessImages[t.dockerfile.from.name] != _|_ {"docker-image://\(_buildlessImages[t.dockerfile.from.name])"},
+									"service:\(t.dockerfile.from.name)",
+								][0]
+							}
+							for k in _runtimeDeps {
+								(k): "service:\(k)"
+							}
+							for f in _copyRefEntries {
+								(f.name): [
+									if _buildlessImages[f.name] != _|_ {"docker-image://\(_buildlessImages[f.name])"},
+									"service:\(f.name)",
+								][0]
+							}
+							for k, v in _userAddlCtx {
+								(k): v
+							}
 						}
-						for f in _copyImageEntries {
-							(f.name): "docker-image://\(f.image)"
-						}
-						if _selfFromIsRef {
-							(t.dockerfile.from.name): "service:\(t.dockerfile.from.name)"
-						}
-						for k in _runtimeDeps {
-							(k): "service:\(k)"
-						}
-						for f in _copyRefEntries {
-							(f.name): "service:\(f.name)"
-						}
-						for k, v in _userAddlCtx {
-							(k): v
+					}
+
+					if len(t.dockerfile.secrets) > 0 {
+						secrets: [for k, _ in t.dockerfile.secrets {k}]
+					}
+
+					if len(t.dockerfile.extra_hosts) > 0 {
+						extra_hosts: t.dockerfile.extra_hosts
+					}
+
+					// Per-target x-bake config — `docker buildx bake -f
+					// compose.yaml` reads build.x-bake.* at this target's
+					// RUN. Same fields fed to bake.<target>.hcl
+					// (gen_bake.cue), so compose-as-bake-input and the
+					// release HCL stay in sync.
+					//
+					// Note: SLSA provenance + SBOM attestations include a
+					// build timestamp baked into the image manifest, so
+					// the manifest digest drifts per build even with all
+					// layers CACHED. compose-spec's `x-bake` doesn't pass
+					// through `attest` / `provenance` / `sbom` fields
+					// (verified via `bake --print`), so they must be
+					// disabled out-of-band by every bake caller. bkid
+					// compose sets BUILDX_NO_DEFAULT_ATTESTATIONS=1 for the
+					// inner-bake; CI workflows must disable them on the outer
+					// host bake. That env var reaches buildx only — `depot
+					// bake` resolves an identical plan with and without it, so
+					// a depot caller must pass `--provenance=false
+					// --sbom=false`, which land in the plan as `attest`.
+					// `bake?: #bake` means non-bake targets leave t.bake
+					// at _|_, so guard before touching its fields.
+					if t.bake != _|_ {
+						"x-bake": {
+							if len(t.bake.platforms) > 0 {
+								platforms: t.bake.platforms
+							}
+
+							// Daemon-local aliases for the type=docker load
+							// flow. Under images:pull nothing loads
+							// locally, and a registry push would resolve
+							// their bare names to docker.io and fail.
+							if !_imagesPull && len(t.bake.tags) > 0 {
+								tags: list.Concat([_tags, t.bake.tags])
+							}
+							if len(t.bake.args) > 0 {
+								args: t.bake.args
+							}
+							if len(t.bake.cache.from) > 0 {
+								"cache-from": t.bake.cache.from
+							}
+							if len(t.bake.cache.to) > 0 {
+								"cache-to": t.bake.cache.to
+							}
+
+							// Targets carrying compose runtime config
+							// (`compose: {}` set on the target) emit an output
+							// so the inner bake's positional `<target>`
+							// invocation materializes them — by default
+							// `type=docker`, loading them into the bkid's
+							// daemon, what `compose up` needs to start the
+							// container. BAYT_COMPOSE_OUTPUT switches that for
+							// the build phase of a build/run split: set it to
+							// `registry` and the bake pushes exactly this set
+							// (the composed-up images the run phase pulls), since
+							// build-only stages (no compose runtime — build,
+							// test, release-*, *_srcs) skip this and stay
+							// cacheonly. Warm/aggregator phases still override
+							// with `--set "*.output=type=cacheonly"`; the
+							// wildcard wins.
+							if t.compose != _|_ {
+								output: ["type=${BAYT_COMPOSE_OUTPUT:-docker}"]
+							}
 						}
 					}
 				}
@@ -1515,79 +1644,6 @@ _copyParents: {
 				if len(t.dockerfile.secrets) > 0 {
 					secrets: [for k, _ in t.dockerfile.secrets {k}]
 				}
-
-				if len(t.dockerfile.extra_hosts) > 0 {
-					extra_hosts: t.dockerfile.extra_hosts
-				}
-
-				// Per-target x-bake config — `docker buildx bake -f
-				// compose.yaml` reads build.x-bake.* at this target's
-				// RUN. Same fields fed to bake.<target>.hcl
-				// (gen_bake.cue), so compose-as-bake-input and the
-				// release HCL stay in sync.
-				//
-				// Note: SLSA provenance + SBOM attestations include a
-				// build timestamp baked into the image manifest, so
-				// the manifest digest drifts per build even with all
-				// layers CACHED. compose-spec's `x-bake` doesn't pass
-				// through `attest` / `provenance` / `sbom` fields
-				// (verified via `bake --print`), so they must be
-				// disabled out-of-band by every bake caller. bkid
-				// compose sets BUILDX_NO_DEFAULT_ATTESTATIONS=1 for the
-				// inner-bake; CI workflows must disable them on the outer
-				// host bake. That env var reaches buildx only — `depot
-				// bake` resolves an identical plan with and without it, so
-				// a depot caller must pass `--provenance=false
-				// --sbom=false`, which land in the plan as `attest`.
-				// `bake?: #bake` means non-bake targets leave t.bake
-				// at _|_, so guard before touching its fields.
-				if t.bake != _|_ {
-					"x-bake": {
-						if len(t.bake.platforms) > 0 {
-							platforms: t.bake.platforms
-						}
-
-						// Daemon-local aliases for the type=docker load
-						// flow. Under images:pull nothing loads
-						// locally, and a registry push would resolve
-						// their bare names to docker.io and fail.
-						if !_imagesPull && len(t.bake.tags) > 0 {
-							tags: list.Concat([_tags, t.bake.tags])
-						}
-						if len(t.bake.args) > 0 {
-							args: t.bake.args
-						}
-						if len(t.bake.cache.from) > 0 {
-							"cache-from": t.bake.cache.from
-						}
-						if len(t.bake.cache.to) > 0 {
-							"cache-to": t.bake.cache.to
-						}
-
-						// Targets carrying compose runtime config
-						// (`compose: {}` set on the target) emit an output
-						// so the inner bake's positional `<target>`
-						// invocation materializes them — by default
-						// `type=docker`, loading them into the bkid's
-						// daemon, what `compose up` needs to start the
-						// container. BAYT_COMPOSE_OUTPUT switches that for
-						// the build phase of a build/run split: set it to
-						// `registry` and the bake pushes exactly this set
-						// (the composed-up images the run phase pulls), since
-						// build-only stages (no compose runtime — build,
-						// test, release-*, *_srcs) skip this and stay
-						// cacheonly. Warm/aggregator phases still override
-						// with `--set "*.output=type=cacheonly"`; the
-						// wildcard wins.
-						if t.compose != _|_ {
-							output: ["type=${BAYT_COMPOSE_OUTPUT:-docker}"]
-						}
-					}
-				}
-			}
-
-			if len(t.dockerfile.secrets) > 0 {
-				secrets: [for k, _ in t.dockerfile.secrets {k}]
 			}
 
 			// A container runs on bare `up` iff it declares a compose block
@@ -1610,7 +1666,7 @@ _copyParents: {
 			if t.compose == _|_ || t.compose.image == _|_ {
 				image: _image
 			}
-			if _imagesPull && (t.compose == _|_ || t.compose.pull_policy == _|_) {
+			if !_buildless && _imagesPull && (t.compose == _|_ || t.compose.pull_policy == _|_) {
 				pull_policy: "${BAYT_PULL_POLICY:-build}"
 			}
 
@@ -1836,18 +1892,21 @@ _copyParents: {
 					let _srcsName = "\(n)_srcs"
 					let _outsName = "\(n)_outs"
 					let _baytName = "\(n)_bayt"
+					let _buildless = [if t.buildless != _|_ {t.buildless}, false][0]
 					services: {
 						(svc): (_service & {"n": n, "t": t}).out
-						if t.emitsSrcs {
+						if !_buildless && t.emitsSrcs {
 							"\(t.project)-\(_srcsName)": (_syntheticSrcsService & {n: _srcsName, "t": t}).out
 						}
-						if len(t.outs.globs) > 0 {
+						if !_buildless && len(t.outs.globs) > 0 {
 							"\(t.project)-\(_outsName)": (_syntheticOutsService & {n: _outsName, "t": t}).out
 						}
-						"\(t.project)-\(_baytName)": (_syntheticBaytTService & {n: _baytName, "t": t}).out
+						if !_buildless {
+							"\(t.project)-\(_baytName)": (_syntheticBaytTService & {n: _baytName, "t": t}).out
+						}
 					}
 
-					if len(t.dockerfile.secrets) > 0 {
+					if !_buildless && len(t.dockerfile.secrets) > 0 {
 						secrets: {
 							for s, src in t.dockerfile.secrets {
 								// Compose-spec shape: per-secret value picks the

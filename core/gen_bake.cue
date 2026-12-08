@@ -35,8 +35,12 @@ import (
 	// build recipe skaffold / goreleaser / depot bake with (whether they push
 	// is the PUSH_IMAGE env var, not a generate-time decision). Plain `bake: {}`
 	// (compose-x-bake-only cache wiring) has no image and is skipped — it wants
-	// no skaffold buildCommand.
-	_emit: {for n, t in _files if t.bake != _|_ if t.bake.image != _|_ {(n): t}}
+	// no skaffold buildCommand. Build-less image-only services have no Bake target.
+	_emit: {
+		for n, t in _files
+		if t.bake != _|_ if t.bake.image != _|_
+		if [if t.buildless != _|_ {!t.buildless}, true][0] {(n): t}
+	}
 
 	// Federated target names (<project.name>-<n>), sorted for a stable
 	// matrix list. The HCL's matrix iterates these, so `name` is one of
@@ -44,18 +48,32 @@ import (
 	_fedNames:   list.Sort([for n, _ in _emit {"\(_project.name)-\(n)"}], list.Ascending)
 	_matrixList: strings.Join([for f in _fedNames {"\"\(f)\""}], ", ")
 
-	// Every target that emits a compose service, i.e. everything bake can
-	// name. Wider than _emit (which is release-image targets only).
-	_svc: {for n, t in _files if t.dockerfile != _|_ {(n): t}}
+	// Every target that emits a buildable compose service, i.e. everything bake
+	// can name. Wider than _emit (which is release-image targets only), minus
+	// build-less image-only services which have no Bake target.
+	_svc: {for n, t in _files if t.dockerfile != _|_ if [if t.buildless != _|_ {!t.buildless}, true][0] {(n): t}}
+
+	// All compose targets (including build-less services) so the runtime
+	// walk traverses through build-less intermediaries before filtering them out.
+	_allSvc: {for n, t in _files if t.dockerfile != _|_ {(n): t}}
+
+	_buildlessSvcs: {
+		for n, t in _files if t.buildless != _|_ if t.buildless {
+			((_serviceName & {project: _project.name, target: n}).out): true
+		}
+		for _, f in depManifests if f.buildless != _|_ if f.buildless {
+			((_serviceName & {project: f.project, target: f.name}).out): true
+		}
+	}
 
 	// The walk runs in compose SERVICE-name space: `depends_on` keys are
 	// service names, and a service name is what a bake target is called.
 	// Keys matching "<project.name>-<target>" are this project's; anything
 	// else is a hand-authored overlay service, kept verbatim as a leaf (its
 	// own edges are unknown). Naming one asserts nothing new — gen_compose
-	// mirrors every depends_on key into `additional_contexts: target:<key>`.
+	// mirrors every buildable depends_on key into `additional_contexts`.
 	_rtEdges: {
-		for n, _ in _svc {
+		for n, _ in _allSvc {
 			("\(_project.name)-\(n)"): [for k, _ in {
 				if _project.targets[n].compose != _|_ {
 					for dk, _ in _project.targets[n].compose.depends_on {(dk): true}
@@ -67,6 +85,9 @@ import (
 				}
 			} {k}]
 		}
+		for _, f in depManifests if f.buildless != _|_ if f.buildless if f.compose != _|_ {
+			((_serviceName & {project: f.project, target: f.name}).out): [for dk, _ in f.compose.depends_on {dk}]
+		}
 	}
 
 	// Bounded frontier walk from integrate; a recursive per-node closure map
@@ -74,16 +95,16 @@ import (
 	// overlay leaf: included in the frontier, never expanded further.
 	_rtEntry: "\(_project.name)-integrate"
 	_rtSteps: [
-		if _svc["integrate"] != _|_ {{(_rtEntry): true}},
-		if _svc["integrate"] == _|_ {{}},
-		for i, _ in [for _, _ in _svc {1}] {
+		if _allSvc["integrate"] != _|_ {{(_rtEntry): true}},
+		if _allSvc["integrate"] == _|_ {{}},
+		for i, _ in [for _, _ in _rtEdges {1}] {
 			{
 				for k, _ in _rtSteps[i] {(k): true}
 				for k, _ in _rtSteps[i] if _rtEdges[k] != _|_ for d in _rtEdges[k] {(d): true}
 			}
 		},
 	]
-	_rtGroupNames: list.Sort([for k, _ in _rtSteps[len(_rtSteps)-1] {k}], list.Ascending)
+	_rtGroupNames: list.Sort([for k, _ in _rtSteps[len(_rtSteps)-1] if _buildlessSvcs[k] == _|_ {k}], list.Ascending)
 
 	_rtGroupList: strings.Join([for f in _rtGroupNames {"\"\(f)\""}], ", ")
 

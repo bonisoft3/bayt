@@ -96,8 +96,25 @@ def backend []: nothing -> string {
 	"local"
 }
 
+const VALID_REMOTE_MODES = ["readwrite", "deps-only", "none"]
+
 def cache-enabled []: nothing -> bool {
 	($env.BAYT_CACHE_ENABLED? | default "true") != "false"
+}
+
+def is-remote-backend []: nothing -> bool {
+	(backend) in ["bazel", "oras"]
+}
+
+# Validate BAYT_CACHE_REMOTE (if set) or manifest cache.remote. Fails loudly on
+# unknown values so typos never silently degrade caching behavior.
+def remote-mode [m: record = {}]: nothing -> string {
+	let env_mode = ($env.BAYT_CACHE_REMOTE? | default "")
+	let mode = if ($env_mode | is-not-empty) { $env_mode } else { ($m.cache?.remote? | default "readwrite") }
+	if not ($mode in $VALID_REMOTE_MODES) {
+		error make { msg: $"cache.nu: invalid remote cache mode '($mode)' \(expected readwrite, deps-only, or none\)" }
+	}
+	$mode
 }
 
 # Append one JSON record per cache.nu invocation to BAYT_CACHE_DEBUG
@@ -188,10 +205,9 @@ def rebase-excludes [g: string, excludes: list<string>]: nothing -> list<string>
 	| where { |w| try { glob "__bayt_wax_probe__" --no-dir --exclude [$w] | ignore; true } catch { false } }
 }
 
-export def expand-globs [globs: list<string>, excludes: list<string>]: nothing -> list<string> {
-	let cwd = (pwd)
-	let norm_sep = { |s: string| if $nu.os-info.name == "windows" { $s | str replace -a '\' '/' } else { $s } }
-	let ex_rules = if ($excludes | is-empty) { [] } else {
+def compile-exclude-rules [excludes: list<string>]: nothing -> record {
+	if ($excludes | is-empty) { return {empty: true, any_re: "", dir_re: ""} }
+	let rules = (
 		$excludes
 		| each { |e| expand-braces (normalize-dot-exclude $e) }
 		| flatten
@@ -201,7 +217,30 @@ export def expand-globs [globs: list<string>, excludes: list<string>]: nothing -
 			if ($trimmed | is-empty) { null } else { {dir_only: $dir_only, re: (to-regex $trimmed)} }
 		}
 		| compact
+	)
+	if ($rules | is-empty) { return {empty: true, any_re: "", dir_re: ""} }
+	{
+		empty:  false
+		any_re: ($rules | where { |r| not $r.dir_only } | get re | str join "|")
+		dir_re: ($rules | get re | str join "|")
 	}
+}
+
+def rel-excluded? [rel: string, rules: record]: nothing -> bool {
+	if $rules.empty { return false }
+	let segs = ($rel | split row "/")
+	let n = ($segs | length)
+	let anc_hit = if $n > 1 {
+		1..($n - 1) | each { $in } | any { |k| (($segs | first $k | str join "/") =~ $rules.dir_re) }
+	} else { false }
+	let file_hit = if ($rules.any_re | is-empty) { false } else { $rel =~ $rules.any_re }
+	$anc_hit or $file_hit
+}
+
+export def expand-globs [globs: list<string>, excludes: list<string>]: nothing -> list<string> {
+	let cwd = (pwd)
+	let norm_sep = { |s: string| if $nu.os-info.name == "windows" { $s | str replace -a '\' '/' } else { $s } }
+	let rules = (compile-exclude-rules $excludes)
 	let found = ($globs | each { |g|
 		let norm = (do $norm_sep $g)
 		let full = (($cwd | path join $g) | path expand --no-symlink)
@@ -213,22 +252,34 @@ export def expand-globs [globs: list<string>, excludes: list<string>]: nothing -
 		} else { [] }
 		[...$lit ...$glb]
 	} | flatten | uniq | where { |p| (($p | path expand --no-symlink | path type) == "file") })
-	if ($ex_rules | is-empty) {
+	if $rules.empty {
 		$found
 	} else {
-		let any_re = ($ex_rules | where { |r| not $r.dir_only } | get re | str join "|")
-		let dir_re = ($ex_rules | get re | str join "|")
 		$found | where { |p|
 			let rel = (do $norm_sep ($p | path relative-to $cwd))
-			let segs = ($rel | split row "/")
-			let n = ($segs | length)
-			let anc_hit = if $n > 1 {
-				1..($n - 1) | each { $in } | any { |k| (($segs | first $k | str join "/") =~ $dir_re) }
-			} else { false }
-			let file_hit = if ($any_re | is-empty) { false } else { $rel =~ $any_re }
-			not ($anc_hit or $file_hit)
+			not (rel-excluded? $rel $rules)
 		}
 	}
+}
+
+def path-matches-globs [rel: string, globs: list<string>, excludes: list<string> = []]: nothing -> bool {
+	if ($globs | is-empty) { return false }
+	let p = ($rel | str replace -a '\' '/' | str replace -r '^\./' '')
+	let expanded_inc = ($globs | each { |g| expand-braces ((normalize-dot-exclude $g) | str trim --left --char '/') } | flatten)
+	let inc_re = ($expanded_inc | each { |g| to-regex $g "docker" } | str join "|")
+	if not ($p =~ $inc_re) { return false }
+	not (rel-excluded? $p (compile-exclude-rules $excludes))
+}
+
+def expand-payload [
+	outs_globs: list<string>,
+	outs_exclude: list<string>,
+	state_globs: list<string> = [],
+	state_exclude: list<string> = [],
+]: nothing -> list<string> {
+	let out_files = (expand-globs $outs_globs $outs_exclude)
+	let state_files = if ($state_globs | is-empty) { [] } else { expand-globs $state_globs $state_exclude }
+	($out_files ++ $state_files | uniq)
 }
 
 # ============================================================================
@@ -301,32 +352,40 @@ def dst-inside-workspace? [cwd_exp: string, rel: string, --allow-dst-dir]: nothi
 	true
 }
 
-# Copy every file under <outs_dir>/** into the corresponding cwd path,
-# creating parent dirs as needed. Missing <outs_dir> is a valid hit —
-# that is what an empty outs list stores. Used by the local-FS restore
-# paths (exact and warm). False means the workspace was left without a
-# partial restore in it; the caller treats that as a miss.
-def restore-outs-from [outs_dir: path]: nothing -> bool {
-	if not ($outs_dir | path exists) { return true }
+# Copy every file under <outs_dir>/** matching optional include/exclude globs
+# into the corresponding cwd path, creating parent dirs as needed. Missing
+# <outs_dir> is a valid hit — that is what an empty outs list stores. Used by
+# the local-FS restore paths (exact and warm). ok=false means the workspace was
+# left without a partial restore in it; the caller treats that as a miss.
+def restore-outs-from [outs_dir: path, include_globs: list<string> = [], exclude_globs: list<string> = []]: nothing -> record {
+	if not ($outs_dir | path exists) { return {ok: true, paths: []} }
 	let cwd = (pwd | path expand)
 	# Canonicalize so symlink-resolved glob results stay relative to base.
 	let base = ($outs_dir | path expand)
-	let srcs = (glob (glob-pat $base "**/*") --no-dir | where { |p| (($p | path expand --no-symlink | path type) == "file") })
+	let all_srcs = (glob (glob-pat $base "**/*") --no-dir | where { |p| (($p | path expand --no-symlink | path type) == "file") })
+	let srcs = if ($include_globs | is-empty) { $all_srcs } else {
+		$all_srcs | where { |src|
+			let rel = (manifest-key ($src | path relative-to $base))
+			path-matches-globs $rel $include_globs $exclude_globs
+		}
+	}
 	# Preflight type and symlink-escape conflicts before mutating the workspace.
 	for src in $srcs {
 		let rel = ($src | path relative-to $base)
 		if not (dst-inside-workspace? $cwd $rel) {
-			return false
+			return {ok: false, paths: []}
 		}
 	}
+	mut rels = []
 	mut i = 0
 	for src in $srcs {
+		let rel = (manifest-key ($src | path relative-to $base))
 		let dst = ($cwd | path join ($src | path relative-to $base))
 		let mkdir_err = (try { mkdir ($dst | path dirname); null } catch { |e| $e.msg })
 		if $mkdir_err != null {
 			for prev in ($srcs | first $i) { rm -f ($cwd | path join ($prev | path relative-to $base)) }
 			print -e $"BAYT_CACHE warn: restore aborted mid-copy, outs cleared: ($mkdir_err)"
-			return false
+			return {ok: false, paths: []}
 		}
 		let copy_err = (try {
 			if (($dst | path expand --no-symlink | path type) != null) { rm -f $dst }
@@ -336,11 +395,12 @@ def restore-outs-from [outs_dir: path]: nothing -> bool {
 		if $copy_err != null {
 			for prev in ($srcs | first ($i + 1)) { rm -f ($cwd | path join ($prev | path relative-to $base)) }
 			print -e $"BAYT_CACHE warn: restore aborted mid-copy, outs cleared: ($copy_err)"
-			return false
+			return {ok: false, paths: []}
 		}
+		$rels ++= [$rel]
 		$i = $i + 1
 	}
-	true
+	{ok: true, paths: $rels}
 }
 
 # Verify an entry against its outs.manifest.json: every recorded file
@@ -368,22 +428,27 @@ def local-verify [entry: path]: nothing -> bool {
 # next run doesn't re-trip). Errors during the copy itself bubble up
 # to the caller's try/catch as warnings (broken cache shouldn't block
 # the build).
-def local-get [key: string]: nothing -> bool {
+def local-get [key: string, include_globs: list<string> = [], exclude_globs: list<string> = []]: nothing -> record {
 	let entry = (local-entry $key)
-	if not ($entry | path exists) { return false }
+	if not ($entry | path exists) { return {hit: false, paths: []} }
 	if not (local-verify $entry) {
 		print -e $"BAYT_CACHE warn: corrupt entry quarantined: ($entry | path basename)"
 		rm -rf $entry
-		return false
+		return {hit: false, paths: []}
 	}
-	restore-outs-from ($entry | path join "outs")
+	let r = (restore-outs-from ($entry | path join "outs") $include_globs $exclude_globs)
+	{hit: $r.ok, paths: $r.paths}
 }
 
-# Store an entry locally. Atomic via tempdir + rename. Skip on
-# already-published (winner-takes-all race semantics).
+# Store an entry locally. Atomic via tempdir + rename. Skip on already-published
+# verified entries (winner-takes-all race semantics); quarantine corrupt ones.
 def local-put [key: string, e: record] {
 	let entry = (local-entry $key)
-	if ($entry | path exists) { return }
+	if ($entry | path exists) {
+		if (local-verify $entry) { return }
+		print -e $"BAYT_CACHE warn: corrupt entry quarantined before publish: ($entry | path basename)"
+		rm -rf $entry
+	}
 
 	let tmp_root = ((local-root) | path join "_tmp")
 	mkdir $tmp_root
@@ -397,7 +462,7 @@ def local-put [key: string, e: record] {
 	# metadata.json records what went IN (inputs, for --similar); this
 	# records what must come OUT.
 	mut rows = []
-	for src in (expand-globs $e.outs $e.outs_exclude) {
+	for src in (expand-payload $e.outs $e.outs_exclude ($e.state? | default []) ($e.state_exclude? | default [])) {
 		let rel = ($src | path relative-to $cwd)
 		let dst = ($outs_tmp | path join $rel)
 		mkdir ($dst | path dirname)
@@ -588,25 +653,29 @@ export def unsafe-rel-path? [p: any]: nothing -> bool {
 	not ((($p_segs | length) > ($a_segs | length)) and (($p_segs | first ($a_segs | length)) == $a_segs))
 }
 
-def bazel-get [key: string]: nothing -> bool {
-	let body = try { http get --headers (bazel-headers) --raw $"(bazel-url)/ac/(bazel-ac-key $key)" } catch { return false }
-	if ($body | is-empty) { return false }
+def bazel-get [key: string, include_globs: list<string> = [], exclude_globs: list<string> = []]: nothing -> record {
+	let body = try { http get --headers (bazel-headers) --raw $"(bazel-url)/ac/(bazel-ac-key $key)" } catch { return {hit: false, paths: []} }
+	if ($body | is-empty) { return {hit: false, paths: []} }
 	# `http get --raw` yields a string for a text content-type and binary
 	# otherwise, and depot serves a small entry as text/plain.
-	let rows = try { $body | into binary | decode utf-8 | from json } catch { return false }
+	let rows = try { $body | into binary | decode utf-8 | from json } catch { return {hit: false, paths: []} }
 	# nushell describes uniform records as `table<…>` and only the empty
 	# list as `list<any>`; an entry is legitimately either.
 	let shape = ($rows | describe)
-	if not (($shape | str starts-with "table") or ($shape | str starts-with "list")) { return false }
+	if not (($shape | str starts-with "table") or ($shape | str starts-with "list")) { return {hit: false, paths: []} }
 	# Paths come off the wire and are joined onto cwd, so one escaping the
 	# workspace would write outside it.
 	if ($rows | any { |r| unsafe-rel-path? ($r | get -o path) }) {
-		return false
+		return {hit: false, paths: []}
+	}
+
+	let rows = if ($include_globs | is-empty) { $rows } else {
+		$rows | where { |r| path-matches-globs $r.path $include_globs $exclude_globs }
 	}
 
 	let cwd = (pwd | path expand)
 	if ($rows | any { |r| not (dst-inside-workspace? $cwd $r.path --allow-dst-dir) }) {
-		return false
+		return {hit: false, paths: []}
 	}
 	# Fetch only what the workspace lacks. A warm worktree after an
 	# unrelated edit differs in a handful of outs, so this is the
@@ -638,7 +707,7 @@ def bazel-get [key: string]: nothing -> bool {
 		print -e $"BAYT_CACHE warn: restore aborted, workspace untouched: (error-leaves $e.details)"
 		false
 	}
-	if not $ok { rm -rf $stage; return false }
+	if not $ok { rm -rf $stage; return {hit: false, paths: []} }
 
 	# A landed `mv` cannot be undone, so recovery clears every declared out
 	# rather than reconciling a partial mix. It assumes the cmd regenerates
@@ -662,7 +731,7 @@ def bazel-get [key: string]: nothing -> bool {
 		false
 	}
 	rm -rf $stage
-	if not $published { return false }
+	if not $published { return {hit: false, paths: []} }
 
 	# Mode is not covered by the content digest, so a file skipped by the
 	# digest check can carry a stale bit in either direction — and `save`
@@ -673,12 +742,12 @@ def bazel-get [key: string]: nothing -> bool {
 			if ($r.exec? | default false) { ^chmod +x $p } else { ^chmod -x $p }
 		}
 	}
-	true
+	{hit: true, paths: ($rows | get path)}
 }
 
-def bazel-put [key: string, outs_globs: list<string>, outs_exclude: list<string>, _manifest: string] {
+def bazel-put [key: string, e: record] {
 	let cwd = (pwd)
-	let files = (expand-globs $outs_globs $outs_exclude)
+	let files = (expand-payload $e.outs $e.outs_exclude ($e.state? | default []) ($e.state_exclude? | default []))
 	# An empty outs list is a real entry, not a skip: it records "this ran
 	# on these inputs", which is what --full consults.
 	let rows = ($files | par-each { |f|
@@ -717,23 +786,65 @@ def oras-ref [project: string, target: string, key: string]: nothing -> string {
 	$"($env.BAYT_CACHE_REGISTRY?):($project)-($target)-($short)"
 }
 
-def oras-get [project: string, target: string, key: string]: nothing -> bool {
+def oras-get [project: string, target: string, key: string, include_globs: list<string> = [], exclude_globs: list<string> = []]: nothing -> record {
 	if (which oras | is-empty) {
 		error make { msg: "cache.nu: BAYT_CACHE_REGISTRY set but `oras` CLI not on PATH" }
 	}
 	let ref = (oras-ref $project $target $key)
 	let exists = (do { run-oras manifest fetch $ref } | complete)
-	if $exists.exit_code != 0 { return false }
-	run-oras pull $ref --output .
-	true
+	if $exists.exit_code != 0 { return {hit: false, paths: []} }
+	if ($include_globs | is-empty) {
+		run-oras pull $ref --output .
+		return {hit: true, paths: []}
+	}
+	let cwd = (pwd)
+	let stage = (mktemp -d | path expand)
+	let pull_res = try {
+		run-oras pull $ref --output $stage
+		{ok: true, err: ""}
+	} catch { |e|
+		{ok: false, err: $e.msg}
+	}
+	if not $pull_res.ok {
+		rm -rf $stage
+		error make { msg: $pull_res.err }
+	}
+	let pairs = (do { cd $stage; expand-globs $include_globs $exclude_globs } | each { |src|
+		let rel = (manifest-key ($src | path relative-to $stage))
+		{src: $src, rel: $rel, dst: ($cwd | path join ($src | path relative-to $stage))}
+	})
+	mut moved = []
+	mut failed_msg = ""
+	for p in $pairs {
+		let step = try {
+			mkdir ($p.dst | path dirname)
+			if ($p.dst | path exists) and (($p.dst | path type) != "file") { rm -rf $p.dst }
+			mv --force $p.src $p.dst
+			{ok: true, err: ""}
+		} catch { |e|
+			{ok: false, err: $e.msg}
+		}
+		if not $step.ok {
+			$failed_msg = $step.err
+			break
+		}
+		$moved = ($moved | append $p.dst)
+	}
+	rm -rf $stage
+	if not ($failed_msg | is-empty) {
+		for dst in $moved { rm -rf $dst }
+		print -e $"BAYT_CACHE warn: ORAS state restore aborted mid-publish, partial state cleared: ($failed_msg)"
+		return {hit: false, paths: []}
+	}
+	{hit: true, paths: ($pairs | get rel)}
 }
 
-def oras-put [project: string, target: string, key: string, outs_globs: list<string>, outs_exclude: list<string>, _manifest: string] {
+def oras-put [project: string, target: string, key: string, e: record] {
 	if (which oras | is-empty) {
 		error make { msg: "cache.nu: BAYT_CACHE_REGISTRY set but `oras` CLI not on PATH" }
 	}
 	let cwd = (pwd)
-	let files = (expand-globs $outs_globs $outs_exclude | each { |f| $f | path relative-to $cwd })
+	let files = (expand-payload $e.outs $e.outs_exclude ($e.state? | default []) ($e.state_exclude? | default []) | each { |f| $f | path relative-to $cwd })
 	if ($files | is-empty) { return }
 	run-oras push (oras-ref $project $target $key) ...$files
 }
@@ -765,26 +876,56 @@ def bazel-similar [current: record]: nothing -> any {
 	{entry: $best.entry, score: $best.score, candidate_count: ($scored | length), winner_meta: $best.meta}
 }
 
-def backend-get [project: string, target: string, key: string]: nothing -> bool {
+# Backend dispatch.
+#
+# project + target are passed for ORAS tag construction and local-FS
+# similarity scoping. Only local-FS persists `e.meta` (metadata.json
+# beside the entry); bazel-remote and ORAS receive similarity pointers
+# only when `--similar` is active.
+def backend-get-result [project: string, target: string, key: string, include_globs: list<string> = [], exclude_globs: list<string> = []]: nothing -> record {
 	match (backend) {
-		"bazel" => (bazel-get $key)
-		"oras"  => (oras-get  $project $target $key)
-		_       => (local-get $key)
+		"bazel" => (bazel-get $key $include_globs $exclude_globs)
+		"oras"  => (oras-get  $project $target $key $include_globs $exclude_globs)
+		_       => (local-get $key $include_globs $exclude_globs)
+	}
+}
+
+def backend-get [project: string, target: string, key: string, include_globs: list<string> = [], exclude_globs: list<string> = []]: nothing -> bool {
+	(backend-get-result $project $target $key $include_globs $exclude_globs).hit
+}
+
+def backend-has [project: string, target: string, key: string]: nothing -> bool {
+	match (backend) {
+		"bazel" => (try { http get --headers (bazel-headers) --raw $"(bazel-url)/ac/(bazel-ac-key $key)" | is-not-empty } catch { false })
+		"oras"  => {
+			if (which oras | is-empty) {
+				error make { msg: "cache.nu: BAYT_CACHE_REGISTRY set but `oras` CLI not on PATH" }
+			}
+			(do { run-oras manifest fetch (oras-ref $project $target $key) } | complete).exit_code == 0
+		}
+		_ => {
+			let entry = (local-entry $key)
+			if not ($entry | path exists) { return false }
+			if (local-verify $entry) { return true }
+			print -e $"BAYT_CACHE warn: corrupt entry quarantined: ($entry | path basename)"
+			rm -rf $entry
+			false
+		}
 	}
 }
 
 def backend-put [project: string, target: string, key: string, e: record] {
 	match (backend) {
 		"bazel" => {
-			bazel-put $key $e.outs $e.outs_exclude $e.manifest
-			if $e.similar and ($e.outs | is-not-empty) {
+			bazel-put $key $e
+			if ($e.similar? | default false) and (($e.outs | is-not-empty) or ($e.state? | default [] | is-not-empty)) {
 				let candidate = ({key: $key, meta: $e.meta, inputs: $e.inputs} | to json --raw)
 				for url in (bazel-pointers $e.meta) {
 					http put --headers (bazel-headers) --content-type "application/json" $url $candidate | ignore
 				}
 			}
 		}
-		"oras"  => { oras-put  $project $target $key $e.outs $e.outs_exclude $e.manifest }
+		"oras"  => { oras-put  $project $target $key $e }
 		_       => { local-put $key $e }
 	}
 }
@@ -811,14 +952,14 @@ def backend-restore-from [handle: any]: nothing -> bool {
 	match (backend) {
 		"local" => {
 			if (local-verify $handle) {
-				restore-outs-from ($handle | path join "outs")
+				(restore-outs-from ($handle | path join "outs")).ok
 			} else {
 				print -e $"BAYT_CACHE warn: corrupt entry quarantined: ($handle | path basename)"
 				rm -rf $handle
 				false
 			}
 		}
-		"bazel" => (bazel-get $handle)
+		"bazel" => (bazel-get $handle).hit
 		_ => false
 	}
 }
@@ -887,6 +1028,159 @@ def assert-cross-deps-built [manifest: string]: nothing -> nothing {
 	}
 }
 
+# Restore missing `state.cache: true` state from same-project chainedDeps
+# using `.task/bayt/<dep>.hash` already baked into the stage (e.g.
+# `FROM :build` -> `integrate` at `compose up` runtime where BuildKit mounts
+# are absent). Restores ONLY the dependency's declared state globs (minus
+# state.exclude) so ordinary dep outs rebuilt downstream are never overwritten,
+# and tracks restored snapshot keys per dep in `.task/bayt/.state-restored/<dep>.key`.
+def restore-dep-states [manifest: string, m: record]: nothing -> nothing {
+	let root = (manifest-root $manifest $m.dir)
+	let dir = ($m.dir? | default "")
+	# Anchor relative BAYT_CACHE_DIR before any `cd $base` changes cwd.
+	let abs_local_root = (if (backend) == "local" { (local-root) | path expand } else { "" })
+	let seen_names = ($m.chainedDeps? | default []
+		| where { |d| $d.dir == $dir and not ($d.name =~ '_(srcs|bayt)$') }
+		| each { |d| $d.name | str replace -r '_outs$' '' }
+		| uniq)
+	for name in $seen_names {
+		let base = (if ($dir | is-empty) or ($dir == ".") { $root } else { $root | path join $dir })
+		let dep = ($base | path join ".bayt" $"bayt.($name).json")
+		if not ($dep | path exists) { continue }
+		let dm = (open --raw $dep | from json)
+		if not ($dm.state?.cache? | default false) { continue }
+		let state_globs = ($dm.state?.globs? | default [])
+		if ($state_globs | is-empty) { continue }
+		let stamp = ($base | path join ".task" "bayt" $"($name).hash")
+		if not ($stamp | path exists) { continue }
+		let dep_key = (open $stamp | str trim)
+		if ($dep_key | is-empty) { continue }
+		let state_excludes = ($dm.state?.exclude? | default [])
+		let marker = ($base | path join ".task" "bayt" ".state-restored" $"($name).json")
+		let prev = (try { open --raw $marker | from json } catch { null })
+		let already_restored = (
+			$prev != null
+			and ($prev.key? == $dep_key)
+			and (($prev.paths? | default []) | all { |rel| ($base | path join $rel | path type) == "file" })
+		)
+		if $already_restored { continue }
+		let get_env = (if ($abs_local_root | is-not-empty) { { BAYT_CACHE_DIR: $abs_local_root } } else { {} })
+		let res = try {
+			with-env $get_env {
+				do { cd $base; backend-get-result $dm.project $dm.name $dep_key $state_globs $state_excludes }
+			}
+		} catch { |e|
+			print -e $"BAYT_CACHE warn: dep state GET failed for ($name) \(($dep_key)\): ($e.msg) — falling through"
+			{hit: false, paths: []}
+		}
+		if $res.hit {
+			mkdir ($marker | path dirname)
+			{key: $dep_key, paths: $res.paths} | to json --raw | save -f $marker
+			print -e $"BAYT_CACHE RESTORE-DEP ($name) ($dep_key)"
+		}
+	}
+}
+
+def overlay-token-file [manifest: string, m_raw: record]: nothing -> path {
+	let root = (manifest-root $manifest $m_raw.dir)
+	let dir = ($m_raw.dir? | default "")
+	let base = (if ($dir | is-empty) or ($dir == ".") { $root } else { $root | path join $dir })
+	$base | path join ".task" "bayt" $".overlay-token.($m_raw.name)"
+}
+
+def clear-overlay-token [manifest: string, m_raw: record] {
+	if ($m_raw.state?.cache? | default false) {
+		rm -f (overlay-token-file $manifest $m_raw)
+	}
+}
+
+def overlay-run-env [manifest: string, m_raw: record, cmd: string, runnable: list<record>]: nothing -> record {
+	if not ($m_raw.state?.cache? | default false) { return {} }
+	if (($env.BAYT_CACHE_OVERLAY_TOKEN? | default "") | is-not-empty) { return {} }
+	if ($cmd | is-empty) or (($runnable | length) <= 1) {
+		return { BAYT_CACHE_OVERLAY_TOKEN: (random uuid) }
+	}
+	let tok_file = (overlay-token-file $manifest $m_raw)
+	let tok = if ($cmd == ($runnable | first | get name)) or (not ($tok_file | path exists)) {
+		let fresh = (random uuid)
+		mkdir ($tok_file | path dirname)
+		$fresh | save -f $tok_file
+		$fresh
+	} else {
+		open --raw $tok_file | str trim
+	}
+	{ BAYT_CACHE_OVERLAY_TOKEN: $tok }
+}
+
+def target-cache-spec [manifest: string, m_raw: record]: nothing -> record {
+	try {
+		# Resolve target-wide scope (unioning each command's independently filtered
+		# inputs) since non-final cmds bail early and only the final/wrapper layer
+		# publishes the target-wide outs + state.
+		let resolved = (resolve-manifest $manifest "")
+		let fp = (manifest-fingerprint $resolved)
+		let cache_state = ($m_raw.state?.cache? | default false)
+		{
+			ok: true,
+			key: $fp.hash,
+			inputs: $fp.inputs,
+			outs: $m_raw.outs.globs,
+			outs_exclude: $m_raw.outs.exclude,
+			state: (if $cache_state { $m_raw.state?.globs? | default [] } else { [] }),
+			state_exclude: (if $cache_state { $m_raw.state?.exclude? | default [] } else { [] }),
+			project: $m_raw.project,
+			target: $m_raw.name,
+		}
+	} catch { |e|
+		{ ok: false, msg: $e.msg }
+	}
+}
+
+# `cache.nu restore-deps` — materialize upstream `state.cache: true` deps
+# without running a wrapped command.
+export def "main restore-deps" [
+	--manifest: string                        # path to .bayt/bayt.<verb>.json
+] {
+	if ($manifest | is-empty) { error make { msg: "cache.nu restore-deps: --manifest required" } }
+	remote-mode | ignore
+	if not (cache-enabled) { return }
+	let m = (open --raw $manifest | from json)
+	let eff_mode = (remote-mode $m)
+	if (is-remote-backend) and ($eff_mode == "none") { return }
+	restore-dep-states $manifest $m
+}
+
+# `cache.nu publish` — publish target-wide outs/state if not already present under
+# the target-wide key (used by multi-cmd wrappers when only non-final cmds ran).
+export def "main publish" [
+	--manifest: string                        # path to .bayt/bayt.<verb>.json
+] {
+	if ($manifest | is-empty) { error make { msg: "cache.nu publish: --manifest required" } }
+	remote-mode | ignore
+	if not ($manifest | path exists) { return }
+	let m_raw = (open --raw $manifest | from json)
+	clear-overlay-token $manifest $m_raw
+	if not (cache-enabled) { return }
+	let rmode = (remote-mode $m_raw)
+	if (is-remote-backend) and ($rmode != "readwrite") { return }
+	let spec = (target-cache-spec $manifest $m_raw)
+	if not $spec.ok {
+		print -e $"BAYT_CACHE bypass: ($spec.msg)"
+		return
+	}
+	if (backend-has $spec.project $spec.target $spec.key) { return }
+	backend-put $spec.project $spec.target $spec.key {
+		outs: $spec.outs,
+		outs_exclude: $spec.outs_exclude,
+		state: $spec.state,
+		state_exclude: $spec.state_exclude,
+		manifest: $manifest,
+		meta: (current-meta $spec.project $spec.target),
+		inputs: $spec.inputs,
+	}
+	print -e $"BAYT_CACHE PUBLISH ($spec.key)"
+}
+
 # `cache.nu run` — restore on hit, run cmd (or skip it under --full), store
 # outs on success. A failed lookup or restore degrades to a miss; a failed
 # store fails the target.
@@ -900,7 +1194,34 @@ export def --wrapped "main run" [
 	let cmd_args = ($cmd_args | each { into string })
 	if ($manifest | is-empty) { error make { msg: "cache.nu run: --manifest required" } }
 	assert-cross-deps-built $manifest
+	# Validate BAYT_CACHE_REMOTE up front so typos fail loudly even when bypassed.
+	remote-mode | ignore
 	if not (cache-enabled) { exit (run-cmd $cmd_args) }
+
+	if not ($manifest | path exists) {
+		print -e $"BAYT_CACHE bypass: manifest not found: ($manifest)"
+		exit (run-cmd $cmd_args)
+	}
+	let m_raw = (open --raw $manifest | from json)
+	let rmode = (remote-mode $m_raw)
+	let remote_backend = (is-remote-backend)
+	let runnable = ($m_raw.cmds? | default [] | where { |c| ($c.do? | default null) != null })
+	let env_ov = (overlay-run-env $manifest $m_raw $cmd $runnable)
+	let is_final_cmd = (($cmd | is-empty) or ($runnable | is-empty) or (($runnable | last | get name) == $cmd))
+	if $remote_backend and ($rmode == "none") {
+		let exit_code = (with-env $env_ov { run-cmd $cmd_args })
+		if $is_final_cmd { clear-overlay-token $manifest $m_raw }
+		exit $exit_code
+	}
+	# Non-final commands of a multi-cmd target cannot store partial outputs and
+	# must never be skipped by `--full` before later commands run; deps-only on
+	# a remote backend likewise skips the target's own remote lookup/store.
+	if ($remote_backend and ($rmode == "deps-only")) or (not $is_final_cmd) {
+		restore-dep-states $manifest $m_raw
+		let exit_code = (with-env $env_ov { run-cmd $cmd_args })
+		if $is_final_cmd { clear-overlay-token $manifest $m_raw }
+		exit $exit_code
+	}
 
 	# Resolving the manifest + computing the key requires every input
 	# in the merkle chain to exist on disk: project srcs, the manifest
@@ -917,43 +1238,24 @@ export def --wrapped "main run" [
 	# inputs feeds similarity scoring on lookup; the merkle hash IS the
 	# exact-match cache key. Bypass if any of these can't be computed
 	# (host invocation with missing dep stamps, malformed manifest, …).
-	let m_or_err = try {
-		let resolved = (resolve-manifest $manifest $cmd)
-		let m = (open --raw $manifest | from json)
-		let fp = (manifest-fingerprint $resolved)
-		{
-			ok: true,
-			# Each cmd of a multi-cmd target keeps its own entry. Its scope
-			# is the manifest plus its own srcs, so two cmds with none (a
-			# composer dump-autoload, then the asset build) hash alike, and
-			# the second would hit the entry the first stored before it ran
-			# and, under --full, skip.
-			key: (if ($cmd | is-empty) { $fp.hash } else { $"($fp.hash)\n($cmd)" | hash sha256 }),
-			inputs: $fp.inputs,
-			# Payload = declared outs only. resolve-manifest's outs union
-			# state for the presence probe; state never enters the cache.
-			# outs.exclude prunes the store-side walk (tool-owned trees
-			# like node_modules must not enter entries).
-			outs: $m.outs.globs,
-			outs_exclude: $m.outs.exclude,
-			project: $m.project,
-			target: $m.name,
-		}
-	} catch { |e|
-		{ ok: false, msg: $e.msg }
-	}
+	let m_or_err = (target-cache-spec $manifest $m_raw)
 	if not $m_or_err.ok {
 		print -e $"BAYT_CACHE bypass: ($m_or_err.msg)"
-		exit (run-cmd $cmd_args)
+		restore-dep-states $manifest $m_raw
+		let exit_code = (with-env $env_ov { run-cmd $cmd_args })
+		clear-overlay-token $manifest $m_raw
+		exit $exit_code
 	}
-	let key     = $m_or_err.key
-	let outs    = $m_or_err.outs
-	let outs_exclude = $m_or_err.outs_exclude
-	let project = $m_or_err.project
-	let target  = $m_or_err.target
-	let scope = ([$project, $target, $cmd, $outs, $outs_exclude, $nu.os-info.name, $nu.os-info.arch] | to json --raw | hash sha256)
-	let meta    = (current-meta $project $target | insert scope $scope)
-	let inputs  = $m_or_err.inputs
+	let key           = $m_or_err.key
+	let outs          = $m_or_err.outs
+	let outs_exclude  = $m_or_err.outs_exclude
+	let state         = $m_or_err.state
+	let state_exclude = $m_or_err.state_exclude
+	let project       = $m_or_err.project
+	let target        = $m_or_err.target
+	let scope         = ([$project, $target, $cmd, $outs, $outs_exclude, $state, $state_exclude, $nu.os-info.name, $nu.os-info.arch] | to json --raw | hash sha256)
+	let meta          = (current-meta $project $target | insert scope $scope)
+	let inputs        = $m_or_err.inputs
 
 	# Three lookup phases:
 	#   1. exact-match on content key
@@ -1007,9 +1309,15 @@ export def --wrapped "main run" [
 	# the cmd entirely. --full + warm-hit still runs cmd because warm
 	# state is by definition "close, not exact" — the tool's
 	# incremental engine has to validate and finish the work.
-	if $exact_hit and $full { exit 0 }
+	if $exact_hit and $full {
+		clear-overlay-token $manifest $m_raw
+		exit 0
+	}
 
-	let exit_code = (run-cmd $cmd_args)
+	restore-dep-states $manifest $m_raw
+
+	let exit_code = (with-env $env_ov { run-cmd $cmd_args })
+	clear-overlay-token $manifest $m_raw
 	if $exit_code != 0 { exit $exit_code }
 
 	if not $exact_hit {
@@ -1018,7 +1326,16 @@ export def --wrapped "main run" [
 		# this build's output under our key. No try/catch — silent
 		# PUT failure means caching is broken for the user explicitly
 		# opted into backend.
-		backend-put $project $target $key {outs: $outs, outs_exclude: $outs_exclude, manifest: $manifest, meta: $meta, inputs: $inputs, similar: $similar}
+		backend-put $project $target $key {
+			outs: $outs,
+			outs_exclude: $outs_exclude,
+			state: $state,
+			state_exclude: $state_exclude,
+			manifest: $manifest,
+			meta: $meta,
+			inputs: $inputs,
+			similar: $similar,
+		}
 	}
 	exit 0
 }
@@ -1073,6 +1390,8 @@ export def "main check" [
 	if not (cache-enabled) { exit 0 }
 
 	let m = (open --raw $manifest | from json)
+	let rmode = (remote-mode $m)
+	if (is-remote-backend) and ($rmode != "readwrite") { exit 0 }
 	let hit = try {
 		backend-get $m.project $m.name $key
 	} catch { |e|
@@ -1144,7 +1463,9 @@ def prepare-deps [manifest: string]: nothing -> bool {
 			# for a wildcard, an optional bracket pattern always present). It
 			# probes from the dep's dir, as the stamp check does: a rooted
 			# pattern would carry the checkout path's own `[` into the match.
-			let state = ($dm.state?.globs? | default [])
+			# Mounted cache overlays (state.cache == true) are unmounted after
+			# container RUN and must not drop stamps or force rebuilds.
+			let state = (if ($dm.state?.cache? | default false) { [] } else { $dm.state?.globs? | default [] })
 			if ($state | is-not-empty) and (not (do { cd $base; outs-present $state })) {
 				# Exactly the dep's own stamps: the target's, plus one per cmd
 				# with a `do` when there are several (the generator's per-cmd

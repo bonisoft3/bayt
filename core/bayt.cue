@@ -1182,12 +1182,15 @@ _cacheScopeMax: _cacheTagBudget - (_cacheTagHash + 2)
 	}
 
 	// state — in-place, tool-owned products (node_modules, warm tool
-	// caches). Presence gates the status skip exactly like outs, but
-	// entries are never CAS-stored/restored and never enter the :outs
-	// synthetic view: the owning tool is the canonical cache, its own
-	// invocation the restore path.
+	// caches) or mounted cache overlays. When `cache` is false (default),
+	// presence gates the status skip and entries never enter CAS or :outs:
+	// the owning tool is the canonical cache. When `cache` is true, cache.nu
+	// stores/restores state in CAS (without entering :outs or OCI layers),
+	// and absent mounted state does not invalidate status/prepare-deps.
 	state: {
-		globs: *[] | [...string]
+		globs:    *[] | [...string]
+		exclude?: [...string]
+		cache?:   bool
 	}
 
 	// visibility — who is allowed to consume this target.
@@ -1291,10 +1294,23 @@ _cacheScopeMax: _cacheTagBudget - (_cacheTagHash + 2)
 	//     does the work delta. Safe when the cmd validates restored
 	//     state — true for every modern build tool.
 	//
-	// Use bayt.cache.full / bayt.cache.similar capabilities to set.
+	//   remote (default "readwrite") — remote backend policy:
+	//     "readwrite" — normal remote GET/PUT when configured.
+	//     "deps-only" — skip remote GET/PUT for this target; restore
+	//                   missing `state.cache: true` upstream chainedDeps.
+	//     "none"      — never hit a remote backend.
+	//
+	// Use bayt.cache.* capabilities to set.
 	cache: {
-		full:    *false | bool
-		similar: *false | bool
+		_remoteDefault: *"readwrite" | "deps-only" | "none"
+		full:           *false | bool
+		similar:        *false | bool
+		if _remoteDefault != "readwrite" {
+			remote: *_remoteDefault | "readwrite" | "deps-only" | "none"
+		}
+		if _remoteDefault == "readwrite" {
+			remote?: "readwrite" | "deps-only" | "none"
+		}
 	}
 }
 

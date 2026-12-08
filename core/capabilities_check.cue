@@ -102,10 +102,25 @@ _cap4: targets: integrate: cmd: "builtin": dockerfile: mounts: [
 	{type: "secret", id: "creds", required: true},
 ]
 
+// --- CAP5: cache policy capabilities set cache.remote cleanly.
+_cap5: #project & {
+	name: "cap5"
+	dir:  "test/cap5"
+	targets: {
+		"integrate": cache.restoreDeps & {cmd: "builtin": do: "go test ./..."}
+		"local":     cache.noRemote & {cmd: "builtin": do: "go test ./..."}
+	}
+}
+_cap5_deps_only: _cap5.targets.integrate.cache.remote & "deps-only"
+_cap5_no_remote: _cap5.targets.local.cache.remote & "none"
+
 // Public aggregator forces evaluation of the hidden _cap* bindings.
 Tests: capabilities: {
 	cap1: _cap1
 	cap2: _cap2
 	cap3: _cap3
 	cap4: _cap4
+	cap5: _cap5
+	cap5_deps_only: _cap5_deps_only
+	cap5_no_remote: _cap5_no_remote
 }

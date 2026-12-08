@@ -5,8 +5,10 @@
 
 use std/assert
 use ./depot.nu [repo-of]
-use ./generate.nu [scan-dir, _inject-runtime, _to-yaml, scan-projects, scan-ancestors, clear-bayt-dir, find-workspace-root, workspace-module, root-for, partition-scan, topo-schedule, run-schedule, check-dirs, custom-outputs, pass1]
+use ./generate.nu [scan-dir, _inject-runtime, _to-yaml, scan-projects, scan-ancestors, clear-bayt-dir, find-workspace-root, workspace-module, root-for, partition-scan, topo-schedule, run-schedule, check-dirs, custom-outputs, pass1, cross-runtime-dep-strings, regen-project]
 use ../runtime/tools.nu [run-cue]
+
+const bayt_dir_const = (path self | path dirname | path dirname)
 
 def main [] {
 	print "Running generate.nu tests...\n"
@@ -48,6 +50,7 @@ def main [] {
 	test_scan_ancestors_skips_siblings_and_stops_at_rooted
 	test_scan_projects_fails_when_pronto_bayt_json_missing
 	test_scan_skips_nested_cue_module
+	test_cross_runtime_deps_resolve_buildless_through_depends_on
 	test_bayt_project_directory_layout
 	test_repo_of_slices_non_ascii_chars
 	test_to_yaml_quotes_yaml11_booleans_and_dates_outside_block_scalars
@@ -509,6 +512,108 @@ def test_scan_skips_nested_cue_module [] {
 	let rows = (try { scan-projects $dir } catch {|e| rm -rf $dir; error make {msg: $e.msg} })
 	rm -rf $dir
 	assert equal ($rows | get name) ["apps_a"]
+}
+
+# Cross-project runtime `compose.depends_on` edges must resolve their target
+# manifests in regen-project and topo-schedule so buildless intermediaries are
+# omitted from Compose additional_contexts and depot.hcl while buildable targets
+# behind them are preserved.
+def test_cross_runtime_deps_resolve_buildless_through_depends_on [] {
+	print "test cross-project compose.depends_on resolves buildless services..."
+	let idx = {app: "apps/app", foo: "libs/foo", foo_bar: "libs/foo_bar"}
+	let got_refs = (cross-runtime-dep-strings {
+		integrate: {
+			compose: {
+				depends_on: {
+					"foo_bar-db": {condition: "service_started"}
+					"app-self": {condition: "service_started"}
+					"overlay-external": {condition: "service_started"}
+				}
+			}
+		}
+	} $idx "apps/app")
+	assert equal $got_refs ["foo_bar:db"]
+
+	let dir = (mktemp -d | path expand)
+	let bayt_dir = $bayt_dir_const
+	let repo_cue = ((find-workspace-root $bayt_dir) | path join "cue.mod")
+	mkdir ($dir | path join "plugins") ($dir | path join "apps" "backproj") ($dir | path join "apps" "dbproj") ($dir | path join "apps" "consumer")
+	cp -r $repo_cue ($dir | path join "cue.mod")
+	if $nu.os-info.name == "windows" {
+		cp -r $bayt_dir ($dir | path join "plugins" "bayt")
+	} else {
+		^ln -s $bayt_dir ($dir | path join "plugins" "bayt")
+	}
+
+	try {
+		"package backproj\n" | save ($dir | path join "apps" "backproj" "bayt.cue")
+		{
+			name: "backproj", dir: "apps/backproj",
+			targets: {
+				api: {
+					cmd: {builtin: {do: "true"}}
+					dockerfile: {from: {name: "busybox:1.36"}}
+					compose: {up: true}
+				}
+			}
+		} | to json | save ($dir | path join "apps" "backproj" "bayt.json")
+
+		"package dbproj\n" | save ($dir | path join "apps" "dbproj" "bayt.cue")
+		{
+			name: "dbproj", dir: "apps/dbproj",
+			targets: {
+				db: {
+					dockerfile: {from: null}
+					compose: {
+						up: true
+						image: "postgres:18"
+						depends_on: {"backproj-api": {condition: "service_started"}}
+					}
+				}
+			}
+		} | to json | save ($dir | path join "apps" "dbproj" "bayt.json")
+
+		"package consumer\n" | save ($dir | path join "apps" "consumer" "bayt.cue")
+		{
+			name: "consumer", dir: "apps/consumer",
+			targets: {
+				integrate: {
+					cmd: {builtin: {do: "true"}}
+					dockerfile: {from: {name: "busybox:1.36"}}
+					compose: {
+						up: true
+						depends_on: {"dbproj-db": {condition: "service_started"}}
+					}
+				}
+			}
+		} | to json | save ($dir | path join "apps" "consumer" "bayt.json")
+
+		let scanned = (scan-projects $dir)
+		let parts = (partition-scan $scanned)
+		let sched = (topo-schedule ["apps/consumer"] $parts.local $parts.index)
+		# backproj must come before dbproj, and dbproj before consumer.
+		assert equal $sched.order ["apps/backproj" "apps/dbproj" "apps/consumer"]
+
+		do {
+			cd $dir
+			for d in $sched.order {
+				let row = ($parts.local | where dir_rel == $d | first)
+				regen-project $row.path $d $parts.index $dir $row.targets --depot
+			}
+		}
+
+		let comp = (open ($dir | path join "apps" "consumer" ".bayt" "compose.integrate.yaml"))
+		let ctx = ($comp.services."consumer-integrate".build.additional_contexts? | default {})
+		assert (($ctx | get -o "dbproj-db") == null) $"buildless cross-project runtime dep must not appear in additional_contexts: ($ctx)"
+		assert equal ($ctx | get -o "backproj-api") "service:backproj-api"
+		let depot = (open --raw ($dir | path join "apps" "consumer" ".bayt" "depot.hcl"))
+		assert (not ($depot | str contains '"dbproj-db"')) $"depot.hcl must exclude cross-project buildless service: ($depot)"
+		assert ($depot | str contains '"consumer-integrate"')
+	} catch {|e|
+		rm -rf $dir
+		error make {msg: ($e.rendered? | default $e.msg)}
+	}
+	rm -rf $dir
 }
 
 def test_bayt_project_directory_layout [] {

@@ -136,6 +136,8 @@ def main [] {
 	let neg_wait_without_dep = ["./tests/_negative_wait_without_dep/"]
 	let neg_rooted_unnamed = ["./tests/_negative_rooted_unnamed/"]
 	let neg_discriminator = ["./tests/_negative_discriminator/"]
+	let neg_go_conflict = ["./tests/_negative_go_cache_conflict/"]
+	let neg_go_build_conflict = ["./tests/_negative_go_build_cache_conflict/"]
 	let pos_ci_srcs = ["./tests/_positive_ci_srcs/"]
 	# Consumer-side proof that a distros fragment unifies into both the
 	# preamble arm and #cmd.dockerfile, the way a project composes it.
@@ -188,6 +190,8 @@ def main [] {
 	$failed = $failed + (eval-fail-msg "a container wait outside the deps must fail, naming the dep" $neg_wait_without_dep "waits on database without depending on it")
 	$failed = $failed + (export-fail-msg "a project rooted at itself must name itself" $neg_rooted_unnamed "out.name: incomplete value string")
 	$failed = $failed + (eval-fail-msg "a malformed discriminator must fail" $neg_discriminator "out.discriminator")
+	$failed = $failed + (eval-fail-msg "sayt.#go.out must reject bakeBuildCache + cacheOverlay together" $neg_go_conflict "bakeBuildCache and cacheOverlay are mutually exclusive")
+	$failed = $failed + (eval-fail-msg "Go.#build.out must reject bakeBuildCache + cacheOverlay together" $neg_go_build_conflict "bakeBuildCache and cacheOverlay are mutually exclusive")
 
 	if $failed > 0 {
 		print $"($failed) failure\(s\)"

@@ -51,10 +51,12 @@ _bakedBuildCheck: {
 	}
 }
 
-// Flock-safe Go cache mounts share concurrently even when project-scoped or global.
+// Flock-safe Go cache mounts share concurrently; overlay's active projection stays target-locked.
 _goMountsShared: {
-	mod:   _modCacheMount.sharing & "shared"
-	build: _buildCacheMount.sharing & "shared"
+	mod:           _modCacheMount.sharing & "shared"
+	build:         _buildCacheMount.sharing & "shared"
+	overlayScope:  _overlayActiveMount.scope & "target"
+	overlayLocked: _overlayActiveMount.sharing & "locked"
 }
 
 // Default Go.build excludes **/*_test.go (so test edits don't re-key build),
@@ -62,6 +64,28 @@ _goMountsShared: {
 _defaultBuildExcludesTests:  (build.srcs.defaultExclude["go-tests"] & {glob: _}).glob & "**/*_test.go"
 _defaultBuildNoTestdataExcl: build.srcs.defaultExclude & {["go-testdata"]: _|_}
 
+// Opt-in cacheOverlay keeps shared /root/.cache/go-build and projects target-locked .gobuildcache via state.cache: true.
+_overlayBuildParam: (#build & {cacheOverlay: true}).out
+_overlayBuildFrag:  build & cacheOverlay
+_overlayBuildCheck: {
+	for label, o in {"param": _overlayBuildParam, "frag": _overlayBuildFrag} {
+		(label): {
+			cmdMountTarget:          o.cmd.builtin.dockerfile.mounts & [_buildCacheMount]
+			dfMountTarget:           o.dockerfile.mounts & [_overlayActiveMount]
+			stateCache:              o.state.cache & true
+			stateGlobs:              o.state.globs & [".gobuildcache/[0-9a-f][0-9a-f]/*"]
+			hasPreamble:             list.Contains([for k, _ in o.dockerfile.defaultPreamble {k}], "go-buildcache") & true
+			preambleOverlayArg:      strings.Contains(o.dockerfile.defaultPreamble["go-buildcache"].line, "-overlay ") & true
+			preambleDisablesGoenv:   strings.Contains(o.dockerfile.defaultPreamble["go-buildcache"].line, "GOENV=off") & true
+			preambleUnsetsCrossArch: strings.Contains(o.dockerfile.defaultPreamble["go-buildcache"].line, "unset GOOS GOARCH") & true
+			epilogueStripsProg:      strings.Contains(o.dockerfile.epilogue[0], "sed -i '/^GOCACHEPROG=/d' /root/.config/go/env") & true
+			keepsTestsExclude:       (o.srcs.defaultExclude["go-tests"] & {glob: _}).glob & "**/*_test.go"
+		}
+	}
+}
+
+// Standalone cacheOverlay fragment and compileTests companion.
+_standaloneOverlayState: cacheOverlay.state.cache & true
 _compileTestsCheck: {
 	cmd:   compileTests.cmd.builtin.do & "go test -exec true ./..."
 	globs: (compileTests.srcs.defaultGlobs["go-test"] & {glob: _}).glob & "**/*_test.go"

@@ -28,6 +28,14 @@ def "main cache check" [--manifest: string, --stamp-file: string, --outs-only] {
 	cache main check --manifest $manifest --stamp-file $stamp_file --outs-only=$outs_only
 }
 
+def "main cache restore-deps" [--manifest: string] {
+	cache main restore-deps --manifest $manifest
+}
+
+def "main cache publish" [--manifest: string] {
+	cache main publish --manifest $manifest
+}
+
 def "main cache gc" [--max-bytes: int = 10737418240] {
 	cache main gc --max-bytes $max_bytes
 }
