@@ -48,6 +48,12 @@ def main [] {
 	test_failed_cmd_does_not_pollute_cache
 	test_gc_evicts_oldest_to_budget
 	test_gc_noop_under_budget
+	test_gc_if_due_skips_walk_on_fresh_stamp
+	test_gc_if_due_walks_on_stale_stamp_and_refreshes_it
+	test_gc_if_due_walks_without_stamp_and_writes_it
+	test_gc_manual_ignores_fresh_stamp
+	test_gc_interval_zero_is_always_due
+	test_gc_if_due_treats_future_stamp_as_due
 	test_unresolvable_manifest_bypasses
 	test_warm_hit_restores_similar_entry
 	test_no_similar_flag_no_warm_restore
@@ -940,6 +946,92 @@ def test_gc_noop_under_budget [] {
 	let root = (make-fake-cache 3 1048576)   # ~3.2MB total
 	let survivors = (gc-survivors $root 10485760)   # 10MB budget
 	assert (($survivors | length) == 3) $"all 3 entries should survive: ($survivors)"
+	print "  ok\n"
+}
+
+# Same as gc-survivors, but passes `--if-due` and the interval (default
+# pinned so an exported BAYT_CACHE_GC_INTERVAL cannot change a test), and
+# fails on a non-zero exit.
+def gc-due-survivors [root: path, max_size: int, interval: string = "3600"]: nothing -> list<string> {
+	let r = (with-env { BAYT_CACHE_DIR: $root, BAYT_CACHE_MAX_SIZE: ($max_size | into string), BAYT_CACHE_GC_INTERVAL: $interval } {
+		do { ^nu $cache_nu gc --if-due } | complete
+	})
+	assert ($r.exit_code == 0) $"gc --if-due failed: ($r.stderr)"
+	ls ($root | path join "ab") | get name | each { |p| $p | path basename } | sort
+}
+
+# How long ago the stamp was last touched.
+def gc-stamp-age [root: path]: nothing -> duration {
+	(date now) - (ls -D ($root | path join "_gc_stamp") | get 0.modified)
+}
+
+# (7a) A fresh stamp makes `gc --if-due` return before walking, even over budget.
+def test_gc_if_due_skips_walk_on_fresh_stamp [] {
+	print "test gc --if-due skips the walk on a fresh stamp..."
+	let root = (make-fake-cache 5 1048576)
+	let stamp = ($root | path join "_gc_stamp")
+	touch $stamp
+	let before = (ls -D $stamp | get 0.modified)
+	let survivors = (gc-due-survivors $root 3145728)
+	assert (($survivors | length) == 5) $"nothing should be evicted: ($survivors)"
+	assert ((ls -D $stamp | get 0.modified) == $before) "a skipped walk must not touch the stamp"
+	print "  ok\n"
+}
+
+# (7b) A stale stamp is due: the walk evicts and refreshes the stamp.
+def test_gc_if_due_walks_on_stale_stamp_and_refreshes_it [] {
+	print "test gc --if-due walks on a stale stamp and refreshes it..."
+	let root = (make-fake-cache 5 1048576)
+	let stamp = ($root | path join "_gc_stamp")
+	touch $stamp
+	touch --modified --date "2025-01-01 00:00:00" $stamp
+	let survivors = (gc-due-survivors $root 3145728)
+	assert (($survivors | length) <= 3) $"stale stamp should walk and evict: ($survivors)"
+	assert ((gc-stamp-age $root) < 1hr) "stamp should be refreshed after the walk"
+	print "  ok\n"
+}
+
+# (7c) No stamp is due: the walk evicts and writes the stamp.
+def test_gc_if_due_walks_without_stamp_and_writes_it [] {
+	print "test gc --if-due walks without a stamp and writes it..."
+	let root = (make-fake-cache 5 1048576)
+	let survivors = (gc-due-survivors $root 3145728)
+	assert (($survivors | length) <= 3) $"no stamp should walk and evict: ($survivors)"
+	assert (($root | path join "_gc_stamp" | path exists)) "stamp should be written"
+	print "  ok\n"
+}
+
+# (7d) A hand-run `gc` (no flag) ignores the stamp.
+def test_gc_manual_ignores_fresh_stamp [] {
+	print "test plain gc ignores a fresh stamp..."
+	let root = (make-fake-cache 5 1048576)
+	touch ($root | path join "_gc_stamp")
+	let survivors = (with-env { BAYT_CACHE_GC_INTERVAL: "3600" } { gc-survivors $root 3145728 })
+	assert (($survivors | length) <= 3) $"plain gc should evict: ($survivors)"
+	print "  ok\n"
+}
+
+# (7e) BAYT_CACHE_GC_INTERVAL=0 makes every call due, fresh stamp or not.
+def test_gc_interval_zero_is_always_due [] {
+	print "test BAYT_CACHE_GC_INTERVAL=0 makes gc --if-due always walk..."
+	let root = (make-fake-cache 5 1048576)
+	touch ($root | path join "_gc_stamp")
+	let survivors = (gc-due-survivors $root 3145728 "0")
+	assert (($survivors | length) <= 3) $"interval 0 should evict: ($survivors)"
+	print "  ok\n"
+}
+
+# (7f) A stamp dated in the future (clock moved back, cache copied from
+# another host) is due, not fresh for years.
+def test_gc_if_due_treats_future_stamp_as_due [] {
+	print "test gc --if-due treats a future stamp as due..."
+	let root = (make-fake-cache 5 1048576)
+	let stamp = ($root | path join "_gc_stamp")
+	touch $stamp
+	touch --modified --date "2099-01-01 00:00:00" $stamp
+	let survivors = (gc-due-survivors $root 3145728)
+	assert (($survivors | length) <= 3) $"future stamp should walk and evict: ($survivors)"
+	assert ((gc-stamp-age $root) < 1hr) "stamp should be reset to now"
 	print "  ok\n"
 }
 

@@ -23,6 +23,9 @@
 #   BAYT_CACHE_ENABLED   "false" bypasses the wrap entirely
 #   BAYT_CACHE_MAX_SIZE  local-FS GC budget in bytes (default 10GB)
 #   BAYT_CACHE_NO_GC     "true" skips gc at end of generate-bayt
+#   BAYT_CACHE_GC_INTERVAL
+#                        seconds between the walks `gc --if-due` makes
+#                        (default 3600; 0 = every call)
 #   BAYT_CACHE_DEBUG     path; appends one JSON record per invocation
 #                        with the cache decision (for tests + debugging)
 #   BAYT_CACHE_BRANCH    used by --similar's metadata scoring
@@ -1488,13 +1491,31 @@ def prepare-deps [manifest: string]: nothing -> bool {
 # evicts oldest-mtime first until total is under BAYT_CACHE_MAX_SIZE
 # (default 10 GB). Quiet on no-op. Generate-bayt.nu invokes this at
 # the end of regeneration unless BAYT_CACHE_NO_GC=true.
+#
+# The walk `du`s every entry, seconds on a full cache even when under
+# budget. `--if-due` (generate's call) skips it while `<root>/_gc_stamp`,
+# whose mtime is the last completed walk, is younger than
+# BAYT_CACHE_GC_INTERVAL seconds (default 3600; 0 or negative = always
+# due). The budget may therefore be exceeded for up to one interval
+# between walks; disk-constrained setups can set the interval to 0. A
+# stamp dated in the future (clock moved back, cache copied from another
+# host) counts as due. A bare `gc` always walks. Both touch the stamp when
+# the walk completes; it is a file at the root, outside the `*/*`
+# directories entries are globbed as.
 export def "main gc" [
 	--max-bytes: int = 10737418240            # default 10 GB
+	--if-due                                  # walk only if the last walk is older than the interval
 ] {
 	if (backend) != "local" { return }                       # remote backends self-manage
 	if (($env.BAYT_CACHE_NO_GC? | default "") == "true") { return }
 	let root = (local-root)
 	if not ($root | path exists) { return }
+	let stamp = ($root | path join "_gc_stamp")
+	if $if_due and ($stamp | path exists) {
+		let interval = ($env.BAYT_CACHE_GC_INTERVAL? | default "3600" | into int) * 1sec
+		let age = ((date now) - (ls -D $stamp | get 0.modified))
+		if $age >= 0sec and $age < $interval { return }
+	}
 
 	# Budget is bytes (int). du returns filesize values; convert via
 	# `into int` so arithmetic and comparisons work uniformly.
@@ -1513,17 +1534,18 @@ export def "main gc" [
 		}
 	)
 	let total = if ($entries | is-empty) { 0 } else { $entries | get size | math sum }
-	if $total <= $budget { return }
-
-	let to_drop = ($entries | sort-by mtime | reduce --fold {acc: [], saved: 0} { |row, st|
-		if (($total - $st.saved) <= $budget) { $st } else {
-			{acc: ($st.acc | append $row), saved: ($st.saved + $row.size)}
-		}
-	})
-	for row in $to_drop.acc { rm -rf $row.path }
-	let n = ($to_drop.acc | length)
-	let reclaimed = ($to_drop.saved | into filesize)
-	print -e $"BAYT_CACHE gc: evicted ($n) entries, ($reclaimed) reclaimed"
+	if $total > $budget {
+		let to_drop = ($entries | sort-by mtime | reduce --fold {acc: [], saved: 0} { |row, st|
+			if (($total - $st.saved) <= $budget) { $st } else {
+				{acc: ($st.acc | append $row), saved: ($st.saved + $row.size)}
+			}
+		})
+		for row in $to_drop.acc { rm -rf $row.path }
+		let n = ($to_drop.acc | length)
+		let reclaimed = ($to_drop.saved | into filesize)
+		print -e $"BAYT_CACHE gc: evicted ($n) entries, ($reclaimed) reclaimed"
+	}
+	touch $stamp
 }
 
 # `cache.nu status` — local-FS only quick view of size + entry count.
@@ -1563,10 +1585,11 @@ def main [] {
 	print ""
 	print "Subcommands:"
 	print "  run --manifest <path> [--cmd <name>] [--full] [--similar] -- <cmd...>"
-	print "  gc [--max-bytes <N>]"
+	print "  gc [--max-bytes <N>] [--if-due]"
 	print "  status"
 	print "  clear"
 	print ""
 	print "Env: BAYT_CACHE_URL | BAYT_CACHE_REGISTRY | BAYT_CACHE_DIR (selects backend)"
-	print "     BAYT_CACHE_TOKEN, BAYT_CACHE_ENABLED, BAYT_CACHE_MAX_SIZE, BAYT_CACHE_NO_GC"
+	print "     BAYT_CACHE_TOKEN, BAYT_CACHE_ENABLED, BAYT_CACHE_MAX_SIZE, BAYT_CACHE_NO_GC,"
+	print "     BAYT_CACHE_GC_INTERVAL (seconds between `gc --if-due` walks, default 3600)"
 }
