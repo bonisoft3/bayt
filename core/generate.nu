@@ -1003,11 +1003,11 @@ def _main [--recursive (-r), --all, --depot] {
 					regen-project $bayt_cue $project_rel {} $found.root $self_row.targets --depot=$depot
 				}
 			}
-			run-nu $cache_nu gc
+			run-nu $cache_nu gc --if-due
 			return
 		}
 		generate-root $found.root null --here=$here --rooted=$found.rooted --recursive=false --all=false --depot=$depot
-		run-nu $cache_nu gc
+		run-nu $cache_nu gc --if-due
 		return
 	}
 	let scanned = (scan-projects $workspace_root)
@@ -1018,12 +1018,15 @@ def _main [--recursive (-r), --all, --depot] {
 
 	# Run cache GC at end of generation: regen happens after bayt.cue
 	# edits, exactly when projects most likely have accumulated cache
-	# cruft from the prior shape. NOT cheap — it `du`s every cache entry
-	# to decide, seconds on a full cache, even when under budget. Opt-out
-	# via BAYT_CACHE_NO_GC=true for CI / disk-pressured envs. Errors
+	# cruft from the prior shape. The walk `du`s every cache entry, tens
+	# of seconds on a large cache even when under budget, so `--if-due`
+	# makes it at most once per BAYT_CACHE_GC_INTERVAL (default an hour; 0
+	# or negative = every time). The budget may be exceeded for up to one
+	# interval between walks: disk-constrained setups set the interval to
+	# 0. Opt-out via BAYT_CACHE_NO_GC=true for CI / disk-pressured envs. Errors
 	# propagate — silently swallowed GC means the cache fills until it
 	# eats the disk.
-	run-nu $cache_nu gc
+	run-nu $cache_nu gc --if-due
 }
 
 # generate-root generates within one workspace root. A rooted project nested
