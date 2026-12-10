@@ -466,6 +466,12 @@ _copyParents: {
 					let _md = [if s.mode != _|_ {",mode=\(s.mode)"}, ""][0]
 					"--mount=type=secret,id=\(s.id)\(_tg)\(_md)"
 				},
+				// A secret's var.path is written inside the RUN, so its
+				// directory is a tmpfs: the file is readable by the cmd and
+				// never lands in the committed layer.
+				for d in (_uniqStrings & {in: [for s in _inject.secrets if s.var != _|_ if s.var.path != _|_ {path.Dir(s.var.path, path.Unix)}]}).out {
+					"--mount=type=tmpfs,target=\(d)"
+				},
 			]},
 		][0]
 
@@ -491,7 +497,8 @@ _copyParents: {
 		// --- inject body assembly ---
 		// Auto-emitted pre lines from secrets[].var sugar.
 		//   var.contents: "VAR"     → export VAR="$(cat <path>)"
-		//   var.path:     "/abs/p"  → guarded mkdir + cp <path> /abs/p
+		//   var.path:     "/abs/p"  → guarded mkdir + cp <path> /abs/p, on a
+		//                              tmpfs at dirname(/abs/p) so no layer keeps it
 		// Both can be set on the same secret; emission order matches the
 		// schema (contents first). Empty mounted secrets (compose env-
 		// source unset → zero-byte file) skip placement so partial
