@@ -55,7 +55,7 @@ _dr2: #project & {
 			dockerfile: {
 				network: "host"
 				inject: {
-					secrets: [{id: "token", var: contents: "TOKEN"}]
+					secrets: [{id: "token", var: contents: "TOKEN"}, {id: "cfg", var: path: "/root/.cfgdir/c.json"}]
 					steps:   [{pre: "echo setup-marker", post: "echo teardown-marker"}]
 				}
 			}
@@ -64,6 +64,9 @@ _dr2: #project & {
 }
 _dr2_body:       (#dockerComposeGen & {project: _dr2, depManifests: {}}).dockerfiles.check
 _dr2_secret:     strings.Contains(_dr2_body, "--mount=type=secret,id=token") & true
+// A var.path secret is copied inside the RUN onto a tmpfs of its directory, so no layer keeps it.
+_dr2_tmpfs:      strings.Contains(_dr2_body, "--mount=type=tmpfs,target=/root/.cfgdir") & true
+_dr2_tmpfs_once: len(strings.Split(_dr2_body, "--mount=type=tmpfs")) & 2
 _dr2_export:     strings.Contains(_dr2_body, "export TOKEN=") & true
 _dr2_setup:      strings.Contains(_dr2_body, "echo setup-marker") & true
 _dr2_teardown:   strings.Contains(_dr2_body, "trap 'echo teardown-marker' EXIT") & true

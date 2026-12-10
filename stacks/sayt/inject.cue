@@ -180,6 +180,9 @@ inject: {
 			{id: "buildx_instance", var: contents: "BUILDX_INSTANCE"},
 			// path writes config.json for this CLI; contents re-exports
 			// DOCKER_AUTH_CONFIG so a nested compose-up re-derives the creds.
+			// /root/.docker is a tmpfs for the RUN (a var.path secret's dir
+			// is), so the registry credentials, and the buildx instance
+			// above, are readable by the cmd and never kept in an image layer.
 			{id: "docker_config", var: {contents: "DOCKER_AUTH_CONFIG", path: "/root/.docker/config.json"}, mode: "0600"},
 		]
 		defaultSteps: "unix-socket-forward": {
