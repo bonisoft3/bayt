@@ -115,7 +115,7 @@ def bake-target [work: string, bld: string, target: string]: nothing -> record {
     ["--set" "proja_srcs.cache-to=" "--set" "projb_srcs.cache-to="]
   } else { [] })
   (with-env {SOURCE_DATE_EPOCH: "0"} {
-    do { ^docker buildx bake --builder $bld -f $"($work)/bake.hcl" --set $"*.context=($work)" ...$extra --progress=rawjson $target } | complete
+    do { ^docker buildx bake --builder $bld --allow $"fs.read=($work | path expand)" -f $"($work)/bake.hcl" --set $"*.context=($work)" ...$extra --progress=rawjson $target } | complete
   })
 }
 

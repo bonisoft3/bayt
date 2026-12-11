@@ -126,7 +126,7 @@ def fresh-builder [bld: string]: nothing -> nothing {
 def bake-top [work: string, bld: string]: nothing -> record {
   fresh-builder $bld
   (do {
-    ^docker buildx bake --builder $bld -f $"($work)/bake.hcl" --set $"*.context=($work)" --progress=rawjson top
+    ^docker buildx bake --builder $bld --allow $"fs.read=($work | path expand)" -f $"($work)/bake.hcl" --set $"*.context=($work)" --progress=rawjson top
   } | complete)
 }
 
