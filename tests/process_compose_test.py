@@ -62,7 +62,7 @@ class ProcessCompose(unittest.TestCase):
         project = {'name': 'fixture', 'dir': '', 'activate': '', 'targets': targets}
         source = self.base / 'fixture.cue'
         source.write_text('''package fixture
-import b "bonisoft.org/plugins/bayt/core:bayt"
+import b "github.com/bonisoft3/bayt/core:bayt"
 p: b.#project & ''' + json.dumps(project) + '''
 p: targets: server: b.healthcheck.http
 out: {

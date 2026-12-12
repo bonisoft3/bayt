@@ -19,8 +19,8 @@ def main [] {
 	let graph = '
 package fixture
 import (
-  bayt "bonisoft.org/plugins/bayt/core:bayt"
-  sayt "bonisoft.org/plugins/bayt/stacks/sayt"
+  bayt "github.com/bonisoft3/bayt/core:bayt"
+  sayt "github.com/bonisoft3/bayt/stacks/sayt"
 )
 project: bayt.#project & sayt.gate & {
   name: "FIXTURE_NAME"

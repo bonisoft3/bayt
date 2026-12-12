@@ -6,7 +6,7 @@ const repo = (path self | path dirname | path join ".." ".." ".." | path expand)
 def main [--platform: string] {
 	cd $repo
 	let program = '
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 _project: bayt.#project & {
   name: "bkid-toolchain", dir: ".", activate: ""
   targets: check: {

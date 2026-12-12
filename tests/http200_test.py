@@ -97,7 +97,7 @@ class Contract(unittest.TestCase):
         }}
         source = cls.folder / 'fixture.cue'
         source.write_text('''package fixture
-import b "bonisoft.org/plugins/bayt/core:bayt"
+import b "github.com/bonisoft3/bayt/core:bayt"
 p: b.#project & ''' + json.dumps(project) + '''
 p: targets: srv: b.healthcheck.http200
 out: {

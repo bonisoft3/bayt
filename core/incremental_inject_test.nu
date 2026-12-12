@@ -5,7 +5,7 @@ const root = (path self | path dirname | path dirname)
 
 def render [extra: string]: nothing -> record {
 	let program = '
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 _project: bayt.#project & {
   name: "inject-check", dir: ".", activate: ""
   targets: check: {

@@ -1,6 +1,5 @@
 .git
 .github
-.mirror
 tests
 dist
 bayt-stage

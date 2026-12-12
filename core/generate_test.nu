@@ -324,15 +324,16 @@ def test_root_walk_stops_at_cue_mod [] {
 	assert equal $got $dir
 }
 
-# A project's ports are salted with the module it is published under, so its
-# mirror, whose root module that is, generates the same ones; a major bump is
-# no new project.
+# A project's ports are salted with the module it is published under, a member
+# module's own, so its mirror, whose root module that is, generates the same
+# ones; a major bump is no new project.
 def test_module_is_the_published_one [] {
-	print "test the port module is the mirror's, else the workspace's..."
+	print "test the port module is the member module's, else the workspace's..."
 	let dir = (mktemp -d)
-	mkdir ($dir | path join cue.mod) ($dir | path join apps/m/.mirror/cue.mod) ($dir | path join apps/m/sub) ($dir | path join apps/plain)
+	mkdir ($dir | path join cue.mod) ($dir | path join apps/m/cue.mod) ($dir | path join apps/m/sub) ($dir | path join apps/plain)
 	'module: "example.org"\n' | save ($dir | path join cue.mod module.cue)
-	'module: "github.com/acme/m@v2"\n' | save ($dir | path join apps/m/.mirror/cue.mod module.cue)
+	'deps: "github.com/acme/m@v2": replaceWith: "./apps/m"\n' | save ($dir | path join cue.mod local-module.cue)
+	'module: "github.com/acme/m@v2"\n' | save ($dir | path join apps/m/cue.mod module.cue)
 	let mirrored = (workspace-module ($dir | path join apps/m/sub))
 	let plain = (workspace-module ($dir | path join apps/plain))
 	rm -rf $dir
@@ -342,13 +343,13 @@ def test_module_is_the_published_one [] {
 
 # The walk compared an expanded directory to an unexpanded root, so a relative
 # or symlinked path (macOS's /var is /private/var) never met the root and took
-# an enclosing checkout's mirror module, moving every default port.
+# an enclosing module's, moving every default port.
 def test_module_walk_stops_at_the_workspace_root [] {
 	print "test the module walk stops at the workspace root..."
 	let outer = (mktemp -d)
 	let ws = ($outer | path join ws)
-	mkdir ($outer | path join .mirror/cue.mod) ($ws | path join cue.mod) ($ws | path join apps/plain)
-	'module: "github.com/enclosing/x"\n' | save ($outer | path join .mirror/cue.mod module.cue)
+	mkdir ($outer | path join cue.mod) ($ws | path join cue.mod) ($ws | path join apps/plain)
+	'module: "github.com/enclosing/x"\n' | save ($outer | path join cue.mod module.cue)
 	'module: "example.org"\n' | save ($ws | path join cue.mod module.cue)
 	let relative = (do { cd $ws; workspace-module "apps/plain" })
 	let absolute = (workspace-module ($ws | path join apps/plain))
@@ -496,11 +497,17 @@ def test_scan_projects_fails_when_pronto_bayt_json_missing [] {
 }
 
 def test_scan_skips_nested_cue_module [] {
-	print "test scan-projects skips nested standalone cue.mod modules while keeping mirrors..."
+	print "test scan-projects skips nested cue.mod modules while keeping the workspace's members..."
 	let dir = (mktemp -d)
-	mkdir ($dir | path join cue.mod) ($dir | path join apps/a/.mirror/cue.mod) ($dir | path join exp/tmpl/cue.mod) ($dir | path join exp/tmpl/sub)
+	mkdir ($dir | path join cue.mod) ($dir | path join apps/a/cue.mod) ($dir | path join exp/tmpl/cue.mod) ($dir | path join exp/tmpl/sub)
 	'module: "example.com/root@v0"' | save ($dir | path join cue.mod module.cue)
-	'module: "example.com/a@v0"' | save ($dir | path join apps/a/.mirror/cue.mod module.cue)
+	mkdir ($dir | path join apps/up/cue.mod)
+	'deps: "example.com/a@v0": replaceWith: "./apps/a"' | save ($dir | path join cue.mod local-module.cue)
+	'module: "example.com/up@v0"' | save ($dir | path join apps/up/cue.mod module.cue)
+	'deps: "example.com/lib@v0": replaceWith: "../../lib"' | save ($dir | path join apps/up/cue.mod local-module.cue)
+	"" | save ($dir | path join apps/up bayt.cue)
+	{name: "apps_up", dir: "apps/up", targets: {}} | to json | save ($dir | path join apps/up bayt.json)
+	'module: "example.com/a@v0"' | save ($dir | path join apps/a/cue.mod module.cue)
 	"" | save ($dir | path join apps/a bayt.cue)
 	{name: "apps_a", dir: "apps/a", targets: {}} | to json | save ($dir | path join apps/a bayt.json)
 	'module: "example.com/tmpl@v0"' | save ($dir | path join exp/tmpl/cue.mod module.cue)
@@ -511,7 +518,7 @@ def test_scan_skips_nested_cue_module [] {
 
 	let rows = (try { scan-projects $dir } catch {|e| rm -rf $dir; error make {msg: $e.msg} })
 	rm -rf $dir
-	assert equal ($rows | get name) ["apps_a"]
+	assert equal ($rows | get name | sort) ["apps_a" "apps_up"]
 }
 
 # Cross-project runtime `compose.depends_on` edges must resolve their target
@@ -536,9 +543,9 @@ def test_cross_runtime_deps_resolve_buildless_through_depends_on [] {
 
 	let dir = (mktemp -d | path expand)
 	let bayt_dir = $bayt_dir_const
-	let repo_cue = ((find-workspace-root $bayt_dir) | path join "cue.mod")
-	mkdir ($dir | path join "plugins") ($dir | path join "apps" "backproj") ($dir | path join "apps" "dbproj") ($dir | path join "apps" "consumer")
-	cp -r $repo_cue ($dir | path join "cue.mod")
+	mkdir ($dir | path join "cue.mod") ($dir | path join "plugins") ($dir | path join "apps" "backproj") ($dir | path join "apps" "dbproj") ($dir | path join "apps" "consumer")
+	"module: \"example.org/ws\"\nlanguage: version: \"v0.18.0\"\ndeps: \"github.com/bonisoft3/bayt@v0\": {v: \"v0.0.0\", default: true}\n" | save ($dir | path join "cue.mod" "module.cue")
+	"deps: \"github.com/bonisoft3/bayt@v0\": replaceWith: \"./plugins/bayt\"\n" | save ($dir | path join "cue.mod" "local-module.cue")
 	if $nu.os-info.name == "windows" {
 		cp -r $bayt_dir ($dir | path join "plugins" "bayt")
 	} else {
@@ -727,7 +734,7 @@ def test_scan_projects_handles_non_ascii_paths_in_git_repo [] {
 
 	# Verify rendered VS Code multi-cmd joiners deliver literal scripts to child shells.
 	const core_dir = (path self | path dirname)
-	let v3_task = (run-cue export $core_dir -e '_v3_vs.files.build.tasks[0]' | from json)
+	let v3_task = (do { cd $core_dir; run-cue export . -e '_v3_vs.files.build.tasks[0]' } | from json)
 	let shim_dir = (mktemp -d)
 	let rec_script = ($shim_dir | path join "rec.nu")
 	'def --wrapped main [...xs] { (($xs | to json -r) + (char nl)) | save --append $env.V3_SHIM_LOG }' | save $rec_script
@@ -794,8 +801,8 @@ def test_symlinked_cwd_resolves_workspace_and_rooted_project [] {
 	let anc_alias = (scan-ancestors $ws_a ($ws_a | path join "shortcut"))
 	check-dirs $anc_alias $ws_a
 	let bs_mirror_dir = ($ws_a | path join 'nested\app')
-	mkdir ($bs_mirror_dir | path join ".mirror/cue.mod")
-	'module: "example.org/bs-mirror"\n' | save ($bs_mirror_dir | path join ".mirror/cue.mod/module.cue")
+	mkdir ($bs_mirror_dir | path join "cue.mod")
+	'module: "example.org/bs-mirror"\n' | save ($bs_mirror_dir | path join "cue.mod/module.cue")
 	let mod_from_bs = (workspace-module $bs_mirror_dir)
 	rm -rf $outer
 	assert equal $ws_exp $real_ws_exp

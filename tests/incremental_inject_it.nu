@@ -18,7 +18,7 @@ def main [] {
 	# BuildKit outlives every job. A run of its own makes the command its own.
 	let run = (random uuid)
 	let program = ('
-import bayt "bonisoft.org/plugins/bayt/core:bayt"
+import bayt "github.com/bonisoft3/bayt/core:bayt"
 _project: bayt.#project & {
   name: "inject-check", dir: ".", activate: ""
   targets: check: {
