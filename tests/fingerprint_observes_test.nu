@@ -25,15 +25,15 @@ def repo-root []: nothing -> string {
   (^git rev-parse --show-toplevel | str trim)
 }
 
-# Every file git would list, uncommitted work included, in a fresh repository
-# of its own, so enumeration there answers as it does here.
+# Copy working-tree bytes for tracked paths. Parallel suites create and remove
+# untracked fixtures while this snapshot is being read.
 def private-copy [root: string]: nothing -> string {
   let dir = (mktemp -d)
   # -C before -T: GNU tar applies a directory only to the names after it.
   # Windows can create no symlink the tree keeps, so there alone -h copies what
   # a link names; elsewhere the link stays one, as git enumerates it.
   let follow = if $nu.os-info.name == "windows" { ["-h"] } else { [] }
-  do { cd $root; ^git ls-files -co --exclude-standard -z } | ^tar -C $root ...$follow --null -T - -cf - | ^tar -xf - -C $dir
+  do { cd $root; ^git ls-files --cached -z } | ^tar -C $root ...$follow --null -T - -cf - | ^tar -xf - -C $dir
   do { cd $dir; ^git init -q }
   $dir
 }
