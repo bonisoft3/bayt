@@ -379,6 +379,13 @@ no manifest on disk. `task --force` bypasses `status:`, not `if:`; to force a
 run, delete the stamp and outs, or set `BAYT_CACHE_ENABLED=false` with no
 stamp.
 
+**Local cache collection.** After a successful scan, `bayt generate` skips
+collection for `BAYT_CACHE_GC_INTERVAL` seconds (default 3600). Concurrent
+generators can both scan a cold cache. The size budget applies at the next
+scan, even if it changes during the interval. Set the interval to zero to
+scan on every generation, or run `bayt cache gc` to collect immediately.
+Use `BAYT_CACHE_NO_GC=true` to disable both on a read-only cache.
+
 **`state.cache` and `cache.remote`.** `#target.state` carries `globs`,
 `exclude`, and `cache` (default `false`). When `state.cache` is `true` (e.g. a
 mounted tool cache overlay), `cache.nu` includes `state.globs` (minus

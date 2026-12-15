@@ -48,6 +48,7 @@ def main [] {
 	test_failed_cmd_does_not_pollute_cache
 	test_gc_evicts_oldest_to_budget
 	test_gc_noop_under_budget
+	test_gc_interval
 	test_unresolvable_manifest_bypasses
 	test_warm_hit_restores_similar_entry
 	test_no_similar_flag_no_warm_restore
@@ -901,7 +902,7 @@ def make-fake-cache [n: int, bytes_each: int]: nothing -> path {
 		mkdir ($entry | path join "outs")
 		let blob = ($entry | path join "outs" | path join "blob")
 		let stamp = $"2025-01-0($i) 00:00:00"
-		0..<$bytes_each | each { |_| bytes build 0x00 } | bytes collect | save -f $blob
+		"" | fill -w $bytes_each -c x | save -f $blob
 		# Older index → older mtime.
 		touch --modified --date $stamp $entry
 	}
@@ -910,11 +911,12 @@ def make-fake-cache [n: int, bytes_each: int]: nothing -> path {
 
 # Run cache.nu gc against a synthetic cache, returning the entry hashes
 # that survived (sorted).
-def gc-survivors [root: path, max_size: int]: nothing -> list<string> {
-	with-env { BAYT_CACHE_DIR: $root, BAYT_CACHE_MAX_SIZE: ($max_size | into string) } {
-		do { ^nu $cache_nu gc } | complete | ignore
-	}
-	if not (($root | path join "ab") | path exists) { return [] }
+def gc-survivors [root: path, max_size: int, --if-due, --interval: string = "3600"]: nothing -> list<string> {
+	let args = if $if_due { ["--if-due"] } else { [] }
+	let r = (with-env { BAYT_CACHE_DIR: $root, BAYT_CACHE_MAX_SIZE: ($max_size | into string), BAYT_CACHE_GC_INTERVAL: $interval } {
+		do { ^nu $cache_nu gc ...$args } | complete
+	})
+	assert ($r.exit_code == 0) $"gc failed: ($r.stderr)"
 	ls ($root | path join "ab") | get name | each { |p| $p | path basename } | sort
 }
 
@@ -941,6 +943,37 @@ def test_gc_noop_under_budget [] {
 	let survivors = (gc-survivors $root 10485760)   # 10MB budget
 	assert (($survivors | length) == 3) $"all 3 entries should survive: ($survivors)"
 	print "  ok\n"
+}
+
+def test_gc_interval [] {
+	print "test automatic gc throttles only completed scans..."
+	let root = (make-fake-cache 2 8192)
+	let stamp = ($root | path join "_gc_stamp")
+	let invalid = (with-env { BAYT_CACHE_DIR: $root, BAYT_CACHE_GC_INTERVAL: "1h" } {
+		do { ^nu $cache_nu gc --if-due } | complete
+	})
+	assert ($invalid.exit_code != 0 and ($invalid.stderr | str contains "BAYT_CACHE_GC_INTERVAL"))
+	with-env { BAYT_CACHE_NO_GC: "true" } { gc-survivors $root 0 --if-due | ignore }
+	assert not ($stamp | path exists)
+	gc-survivors $root 1048576 --if-due | ignore
+	let before = (ls -D $stamp | get 0.modified)
+	assert equal (gc-survivors $root 0 --if-due --interval "" | length) 2
+	assert equal (ls -D $stamp | get 0.modified) $before
+	assert equal (gc-survivors $root 0 | length) 0
+
+	for date in ["2025-01-01 00:00:00" "2099-01-01 00:00:00"] {
+		let cache = (make-fake-cache 1 8192)
+		let file = ($cache | path join "_gc_stamp")
+		touch $file
+		touch --modified --date $date $file
+		assert equal (gc-survivors $cache 0 --if-due | length) 0
+		let age = ((date now) - (ls -D $file | get 0.modified))
+		assert ($age >= 0sec and $age < 1hr)
+	}
+	let cache = (make-fake-cache 1 8192)
+	touch ($cache | path join "_gc_stamp")
+	assert equal (gc-survivors $cache 0 --if-due --interval "0" | length) 0
+	print "  ok"
 }
 
 # (9) On exact-match miss, lookup falls back to a similar cached entry
