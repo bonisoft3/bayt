@@ -92,3 +92,18 @@ _dr3_has_mise:      strings.Contains(_dr3_body, "mise install") & true
 _dr3_no_playwright: strings.Contains(_dr3_body, "playwright install chromium") & false
 _dr3_tf:            (#taskfileGen & {project: _dr3, depManifests: {}}).files.browser.tasks
 _dr3_tf_playwright: _dr3_tf._cmd_playwright.cmds & ["sh -c \"playwright install chromium\""]
+
+// A file secret must never silently become part of an image layer.
+_dr4: #project & {
+	name: "dr4"
+	dir:  "dr4"
+	targets: check: {
+		dockerfile: from: name: "alpine"
+		cmd: builtin: {
+			do:    "true"
+			shell: "sh"
+			dockerfile: inject: secrets: [{id: "cfg", var: path: "/etc/app/config"}]
+		}
+	}
+}
+_dr4_unmounted: ((#dockerComposeGen & {project: _dr4, depManifests: {}}).dockerfiles.check == _|_) & true

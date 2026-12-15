@@ -461,7 +461,15 @@ _copyParents: {
 		let _injectMountStrs = [
 			if _inject == null {[]},
 			if _inject != null {[
+				if _inject.tmpfs != _|_ for d in _inject.tmpfs {"--mount=type=tmpfs,target=\(d)"},
 				for s in _inject.secrets {
+					if s.var != _|_ if s.var.path != _|_ {
+						let dir = path.Dir(s.var.path, path.Unix)
+						let dirs = [if _inject.tmpfs != _|_ {_inject.tmpfs}, []][0]
+						if dir == "/" || path.Clean(s.var.path, path.Unix) != s.var.path || !list.Contains(dirs, dir) {
+							error("secret \(s.id) needs a clean absolute var.path in a dedicated tmpfs mount at \(dir)")
+						}
+					}
 					let _tg = [if s.target != _|_ {",target=\(s.target)"}, ""][0]
 					let _md = [if s.mode != _|_ {",mode=\(s.mode)"}, ""][0]
 					"--mount=type=secret,id=\(s.id)\(_tg)\(_md)"

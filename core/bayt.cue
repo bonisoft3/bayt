@@ -71,6 +71,8 @@ import (
 // lines in LIFO order, each protected with `${var:-}` guards in
 // the user's source.
 #_cmdInject: {
+	// Kept separate from cmd mounts so stacks can compose their own cache lists.
+	tmpfs?: [...=~"^/[-a-zA-Z0-9_./]+$"]
 	secrets: [...{
 		// Foreign-keyed to a compose `build.secrets[].id` on the
 		// same target. The stack defines both halves; CUE does
@@ -89,7 +91,7 @@ import (
 			// content should be written. Skipped silently when
 			// the mounted secret is empty (compose env-source
 			// unset). Mounting mode is preserved via `cp`.
-			path?: string
+			path?: =~"^/[-a-zA-Z0-9_./]+$"
 		}
 
 		// BuildKit --mount target= (literal absolute path). When

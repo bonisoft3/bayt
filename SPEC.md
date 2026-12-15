@@ -56,7 +56,12 @@ When a target sets `dockerfile.from: null` and `compose.image` without `compose.
 ```
 
 `inject` forces `shell: "sh"`: the wrapped body is a heredoc `RUN` that
-`/bin/sh` interprets.
+`/bin/sh` interprets. For a secret with `var.path`, list its parent
+directory in `inject.tmpfs` (for example, `tmpfs: ["/root/.docker"]`).
+Use a dedicated directory. The mount hides its previous contents for the
+entire RUN, even when the secret is empty, and discards all writes afterward.
+Use `target` for a read-only secret file in a shared directory.
+
 Incremental RUNs retain singleton injection around Task. Multi-command
 injection and differing `dockerfile.do`/shell overrides are rejected: a shared
 Task invocation cannot preserve their individual execution scopes.

@@ -155,6 +155,8 @@ inject: {
 	// canonical client paths so the in-sandbox CLI sees them as if the
 	// user had run `docker buildx create` + `docker login` locally.
 	cmd: "builtin": dockerfile: inject: {
+		// Both config.json and the Buildx instance carry credentials.
+		tmpfs: ["/root/.docker"]
 		secrets: [
 			{id: "docker_host", var: contents: "DOCKER_HOST"},
 			{id: "buildx_builder", var: contents: "BUILDX_BUILDER"},
