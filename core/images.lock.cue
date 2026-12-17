@@ -23,7 +23,7 @@ package bayt
 lock: images: {
 	// The runtime tree consumers COPY onto their PATH — built by
 	// plugins/bayt/Dockerfile.runtime, released on the `runtime/v*` stream.
-	bayt:    "bonitao/bayt-runtime:1.8.0@sha256:c494afa66e325432797634dbe2b5e7e4e9a6961d9ff5adfd287dc4466ff13ce2"
+	bayt:    "bonitao/bayt-runtime:1.9.0@sha256:138fe5cdde4cdde80bfe0425c02e8eece3f6b94783f3310c5cb612814dc62c0d"
 	lazybox: "bonitao/lazybox:0.8.7@sha256:8d791aa3c9b6ee912aac18af698703a899dc007d677fa193489959c55c592bf4"
 	busybox: "busybox:musl@sha256:03db190ed4c1ceb1c55d179a0940e2d71d42130636a780272629735893292223"
 	// Visual lint runs a real browser against a served app, so the
