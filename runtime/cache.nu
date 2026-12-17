@@ -597,13 +597,17 @@ def curl-quote [v: string]: nothing -> string {
 
 # One curl run for many transfers, multiplexed over HTTP/2. The config file
 # keeps the token out of argv, and curl does not forward it across a redirect
-# to another host.
+# to another host. --retry redoes a transfer the server answers with a
+# transient status (408, 429, 500, 502, 503, 504) or a timeout, each on its
+# own: a hosted cache drops an odd PUT under load, and that one 500 failed the
+# whole build after its command had already passed. Every transfer here is
+# safe to repeat — a GET or HEAD, or a PUT of a blob to its content address.
 def bazel-curl [flags: list<string>, lines: list<string>]: nothing -> record {
 	let auth = (bazel-headers | transpose name value | each { |h| $"header = (curl-quote $"($h.name): ($h.value)")" })
 	let dir = (mktemp -d)
 	let cfg = ($dir | path join "curl.cfg")
 	$auth ++ $lines | str join "\n" | save -f $cfg
-	let res = (do { run-curl --globoff --parallel --parallel-max 64 --silent --show-error ...$flags --config $cfg } | complete)
+	let res = (do { run-curl --globoff --parallel --parallel-max 64 --silent --show-error --retry 3 ...$flags --config $cfg } | complete)
 	rm -rf $dir
 	$res
 }
