@@ -26,6 +26,7 @@ def main [] {
 	test_a_synthetic_dep_resolves_from_its_parent
 	test_a_compiler_source_view_invalidates_generation
 	test_a_path_tool_tree_is_part_of_the_toolchain
+	test_cue_replacement_above_project
 	test_an_unemitted_srcs_view_contributes_nothing
 	test_an_unemitted_other_view_is_an_error
 	test_outs_view_chains_through_producer_and_cmd_srcs
@@ -158,6 +159,38 @@ def test_a_path_tool_tree_is_part_of_the_toolchain [] {
 	assert equal $before.stdout $again.stdout
 	assert not equal $before.stdout $after.stdout
 	assert not equal $after.stdout $other.stdout
+}
+
+# Apps without a module of their own import through the checkout's overrides.
+def test_cue_replacement_above_project [] {
+  let tmp = (make-tmp)
+  let app = ($tmp | path join app)
+  let local = ($tmp | path join cue.mod local-module.cue)
+  mkdir $app ($tmp | path join cue.mod) ($tmp | path join lib)
+  'module: "example.com/root@v0", language: version: "v0.18.0"' | save ($tmp | path join cue.mod module.cue)
+  'package app' | save ($app | path join main.cue)
+  'package lib' | save ($tmp | path join lib lib.cue)
+  let key = {||
+    let result = (run-fp $app ["-q" "main.cue"])
+    assert equal $result.exit 0 $result.stderr
+    $result.stdout
+  }
+  let before = (do $key)
+  'deps: "example.com/lib@v0": replaceWith: "./lib"' | save $local
+  let redirected = (do $key)
+  assert not equal $before $redirected
+  assert equal $redirected (do $key)
+  "package lib\nx: 1" | save -f ($tmp | path join lib lib.cue)
+  assert not equal $redirected (do $key)
+  rm $local
+  assert equal $before (do $key)
+  mkdir ($app | path join cue.mod)
+  'module: "example.com/app@v0", language: version: "v0.18.0"' | save ($app | path join cue.mod module.cue)
+  let nested = (do $key)
+  assert not equal $before $nested
+  'deps: "example.com/lib@v0": replaceWith: "./lib"' | save $local
+  assert equal $nested (do $key)
+  rm -rf $tmp
 }
 
 def make-tmp []: nothing -> string {

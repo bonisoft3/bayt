@@ -35,7 +35,7 @@ def is-glob [p: string]: nothing -> bool {
   ($p | str contains "*") or ($p | str contains "?") or ($p =~ '\\\[') or ($p =~ '\[[!^]?\]?[^/\]]*\]')
 }
 
-use ./tools.nu [libc-flavor]
+use ./tools.nu [libc-flavor, run-cue]
 use ./ignore.nu [to-regex, walk-scope, enumerate-scopes, enumerate-scopes-isolated]
 
 # Platform identity folded into every hash. Stops an arm64-mac stamp
@@ -111,7 +111,7 @@ def tree-root [dir: string]: nothing -> string {
 # The `path:` tools the mise files among a target's inputs name. A pinned tool
 # reaches the key through its lock entry; a path tool has none, so its tree is
 # its version (the monorepo's mise.local.toml names the platform's trees).
-def path-tool-trees [files: list<string>, project: string]: nothing -> list<record> {
+def path-tool-dirs [files: list<string>, project: string]: nothing -> list<string> {
   $files
   | where { |p| ($p | path basename) =~ '^\.?mise(\.[A-Za-z0-9_-]+)?\.toml$' }
   | each { |f|
@@ -125,13 +125,11 @@ def path-tool-trees [files: list<string>, project: string]: nothing -> list<reco
           if ($dir | path type) != "dir" {
             error make { msg: $"fingerprint: ($f) names tool ($t.name) at ($version), which is no directory" }
           }
-          {dir: $dir, root: (tree-root $dir)}
+          $dir
         }
       } | compact
     }
   | flatten
-  | uniq-by dir
-  | sort-by dir
 }
 
 # compute-fingerprint — file enumeration + hashing in one pass.
@@ -251,6 +249,34 @@ def expand-src-group [
   ($matched ++ $present_literals)
 }
 
+# CUE resolves imports against the nearest module, which can be above the
+# project. Its replacements can differ from the tools Mise runs.
+def cue-inputs [project: string] {
+  mut base = $project
+  loop {
+    let mod = ($base | path join cue.mod module.cue)
+    if ($mod | path exists) {
+      let local = ($base | path join cue.mod local-module.cue)
+      let version = (open --raw $mod | hash sha256)
+      if not ($local | path exists) { return {hashes: [$version], trees: []} }
+      let module = $base
+      let cfg = (run-cue export $local --out json | from json)
+      let trees = ($cfg.deps? | default {} | values | each { |dep|
+        let path = $dep.replaceWith?
+        if $path != null and $path =~ '^\.\.?/' {
+          let dir = ($module | path join $path | path expand)
+          if ($dir | path type) != "dir" { error make {msg: $"CUE replacement directory missing: ($dir)"} }
+          $dir
+        }
+      })
+      return {hashes: [$version (open --raw $local | hash sha256)], trees: $trees}
+    }
+    let parent = ($base | path dirname)
+    if $parent == $base { return {hashes: [], trees: []} }
+    $base = $parent
+  }
+}
+
 def compute-fingerprint-pure [
   paths: list<string>
   excludes: list<string>
@@ -278,10 +304,18 @@ def compute-fingerprint-pure [
   # stamps and index never among its files. The trees under one root are
   # enumerated together (one git call set, not one per tree), and one a tree
   # above already closes over is not walked again.
-  let tools = (path-tool-trees $files $project | where { |t| $t.dir not-in $seen })
+  let cue = if ($seen | is-empty) and ($files | any { |f| $f | str ends-with ".cue" }) {
+    cue-inputs $proj_exp
+  } else { {hashes: [], trees: []} }
+  let tools = (path-tool-dirs $files $project
+    | append $cue.trees
+    | uniq
+    | sort
+    | where { |dir| $dir not-in $seen }
+    | each { |dir| {dir: $dir, root: (tree-root $dir)} })
   mut cur_indexes = $indexes
   mut cur_dirty = $dirty
-  mut tool_hashes = []
+  mut tool_hashes = $cue.hashes
   for g in ($tools | group-by root | transpose root group) {
     let g_root = ($g.root | path expand)
     let planned = (enumerate-scopes $g_root ($g.group | each { |t| $t.dir | path relative-to $g_root }))
