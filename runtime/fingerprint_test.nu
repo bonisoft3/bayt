@@ -40,6 +40,7 @@ def main [] {
         test_file_symlinks_track_content
     }
 	test_invocation_is_target_scoped
+	test_unit_settings
 	test_docker_hash_differs_from_content
 	test_docker_hash_stable_across_runs
 
@@ -117,6 +118,28 @@ def test_invocation_is_target_scoped [] {
 	assert not equal $first.stdout $base.stdout
 	assert not equal $first.stdout $second.stdout
 	assert equal $base.stdout $unrelated.stdout
+}
+
+def test_unit_settings [] {
+	let tmp = (make-tmp)
+	mkdir ($tmp | path join ".bayt")
+	for target in [test integrate] {
+		write-manifest ($tmp | path join $".bayt/bayt.($target).json") [] --name $target
+	}
+	let key = {|target, settings|
+		let result = with-env $settings { run-fp $tmp ["-q" "--manifest" $".bayt/bayt.($target).json"] }
+		assert equal $result.exit 0 $result.stderr
+		$result.stdout
+	}
+	hide-env -i BATTERY_SEED CASE_FILTER MECHA_GENERATED_FUEL CORTEX_FAST_GENERATED_FUEL HOST_GENERATED_FUEL
+	let alpha = (do $key test {GITHUB_SHA: alpha})
+	assert not equal $alpha (do $key test {GITHUB_SHA: beta})
+	assert equal $alpha (do $key test {GITHUB_SHA: beta, BATTERY_SEED: alpha})
+	for name in [CASE_FILTER MECHA_GENERATED_FUEL CORTEX_FAST_GENERATED_FUEL HOST_GENERATED_FUEL] {
+		assert not equal $alpha (do $key test {GITHUB_SHA: alpha, $name: "1"})
+	}
+	assert equal (do $key integrate {BATTERY_SEED: alpha}) (do $key integrate {BATTERY_SEED: beta})
+	rm -rf $tmp
 }
 
 def test_a_compiler_source_view_invalidates_generation [] {

@@ -33,7 +33,7 @@
 # The contract, and how this per-target cache composes with a tool's own
 # per-task cache: SPEC.md#the-cache.
 
-use ./fingerprint.nu [manifest-fingerprint, manifest-root, outs-present, prep-wax, resolve-manifest, write-stamp]
+use ./fingerprint.nu [compute-fingerprint, test-inputs, manifest-fingerprint, manifest-root, outs-present, prep-wax, resolve-manifest, write-stamp]
 use ./ignore.nu [to-regex]
 use ./tools.nu [run-curl, run-oras]
 
@@ -1126,6 +1126,7 @@ def target-cache-spec [manifest: string, m_raw: record]: nothing -> record {
 		{
 			ok: true,
 			key: $fp.hash,
+			hash_context: $fp.hash_context,
 			inputs: $fp.inputs,
 			outs: $m_raw.outs.globs,
 			outs_exclude: $m_raw.outs.exclude,
@@ -1319,7 +1320,11 @@ export def --wrapped "main run" [
 
 	restore-dep-states $manifest $m_raw
 
-	let exit_code = (with-env $env_ov { run-cmd $cmd_args })
+	let command_env = if $target == "test" and ($env.BAYT_UNIT_GROUPS? | is-not-empty) and ($outs | is-empty) and ($m_raw.state?.globs? | is-empty) {
+		let keys = (unit-keys $m_or_err ($env.BAYT_UNIT_GROUPS | from json))
+		$env_ov | upsert BAYT_UNIT_KEYS ($keys | to json -r)
+	} else { $env_ov }
+	let exit_code = (with-env $command_env { run-cmd $cmd_args })
 	clear-overlay-token $manifest $m_raw
 	if $exit_code != 0 { exit $exit_code }
 
@@ -1569,6 +1574,30 @@ export def "main clear" [] {
 		rm -rf $root
 		print $"cleared: ($root)"
 	}
+}
+
+# An explicit workspace closure already contains the module replacements.
+# Shared files invalidate every group. A private entrypoint belongs only to
+# its declaring group, never to a helper shared between suites.
+export def "main unit-keys" [root: string, ...sources: string] {
+	let groups = ($in | from json)
+	let base = ($root | path expand)
+	let trees = ($sources | where { str ends-with "/**" } | each {|glob|
+		$base | path join ($glob | str replace -r '/\*\*$' '') | path expand
+	})
+	let fp = (compute-fingerprint $sources ["**/.task/**" "**/node_modules/**"] false $base $base [] {} {} ($trees | append $base))
+	unit-keys $fp $groups | to json -r
+}
+
+def unit-keys [fp: record, groups: list] {
+	let private = ($groups | each {|g| $g.files } | flatten)
+	let shared = ($fp.inputs | transpose path digest | where {|row| $row.path not-in $private } | to json -r | hash sha256)
+	let settings = (test-inputs)
+	$groups | each {|g|
+		let own = ($g.files | each {|path| [$path ($fp.inputs | get ([$path] | into cell-path))] })
+		let inputs = if $g.seeded { $settings } else { $settings.options }
+		{$g.name: ([$shared $fp.hash_context $inputs $own] | to json -r | hash sha256)}
+	} | into record
 }
 
 def main [] {

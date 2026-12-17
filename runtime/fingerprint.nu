@@ -376,8 +376,9 @@ def compute-fingerprint-pure [
     let inputs = ($unique | each { |it| {$it.path: $it.hash} } | into record)
     let file_list = ($unique | get hash | str join "\n")
     let dep_list = ($dep_hashes | sort | str join "\n")
-  let hash = ($"(platform-key)\n($dep_list)\n($file_list)" | hash sha256)
-    return {hash: $hash, inputs: $inputs, updates: $updates, indexes: $cur_indexes, dirty: $cur_dirty}
+    let context = $"(platform-key)\n($dep_list)"
+    let hash = ($"($context)\n($file_list)" | hash sha256)
+    return {hash: $hash, hash_context: ($context | hash sha256), inputs: $inputs, updates: $updates, indexes: $cur_indexes, dirty: $cur_dirty}
   }
 
   let xtool = (xattr-tool)
@@ -731,6 +732,9 @@ export def manifest-fingerprint [r: record, docker: bool = false, all_cmds: bool
   let ctx = (context-hashes ($r.contexts? | default []) $docker $root_exp {} $root_trees $dr.indexes $dr.dirty)
   let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ ($r.invocation? | default [])) {} $root_trees [] $ctx.indexes $ctx.dirty ($r.src_groups? | default []))
   flush-indexes $own.dirty
+  if ($r.unit_test? == true) and not $docker and not $all_cmds {
+    return ($own | update hash ([$own.hash (test-inputs)] | to json -r | hash sha256))
+  }
   $own
 }
 
@@ -815,6 +819,17 @@ export def manifest-project [manifest: string]: nothing -> string {
 # The repo root, from a manifest and the project dir it declares.
 export def manifest-root [manifest: string, dir: string]: nothing -> string {
   (0..<(dir-hops $dir) | reduce --fold (manifest-project $manifest) { |_, acc| $acc | path dirname }) | path expand
+}
+
+# An unpinned local exploration reuses its last success until inputs change.
+# Keep unset distinct from an explicit empty filter or fuel.
+export def test-inputs [] {
+  let explicit = ($env.BATTERY_SEED? | default "")
+  let seed = if ($explicit | is-empty) { $env.GITHUB_SHA? | default "" } else { $explicit }
+  let options = ([MECHA_GENERATED_FUEL CORTEX_FAST_GENERATED_FUEL HOST_GENERATED_FUEL HOST_BATTERY_PROFILE HOST_WORKERS CASE_FILTER MECHA_SQL_SOURCE NATIVE_Z3_VERSION] | each {|name|
+    {name: $name, value: ($env | get -o $name)}
+  })
+  {seed: $seed, options: $options}
 }
 
 export def resolve-manifest [manifest: string, cmd: string = "", view: string = "", all_cmds: bool = false]: nothing -> record {
@@ -947,6 +962,7 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
   }
   {
     invocation: $invocation
+    unit_test: ($m.name == "test" and ($view | is-empty) and not $all_cmds)
     stamp:      $".task/bayt/($scope.stamp_name).hash"
     # Ignore rules compose from the repo root down, and `up` is already the hop
     # count to it. Without this the project's own .gitignore would be the only
@@ -1003,6 +1019,7 @@ def merge-inputs [
     deps:       $m.deps
     contexts:   $m.contexts
     invocation: ($m.invocation? | default [])
+    unit_test: ($m.unit_test? | default false)
     paths:      (($m.paths ++ $paths) | uniq)
     excludes:   (($m.excludes ++ $cli_ex) | uniq)
     src_groups: $merged_groups
@@ -1068,6 +1085,11 @@ export def main [
   let fp = (manifest-fingerprint $merged $docker $all_cmds)
 
   if not ($merged.stamp_file | is-empty) {
+    if $merged.unit_test and ($env.BAYT_CACHE_ENABLED? == "false") {
+      if $update_stamp { return }
+      rm -f $merged.stamp_file
+      exit 1
+    }
     if $update_stamp {
       write-stamp $merged.stamp_file $fp.hash
     } else {
