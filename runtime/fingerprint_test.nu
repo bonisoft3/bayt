@@ -40,6 +40,7 @@ def main [] {
         test_file_symlinks_track_content
     }
 	test_invocation_is_target_scoped
+	test_declared_environment
 	test_unit_settings
 	test_docker_hash_differs_from_content
 	test_docker_hash_stable_across_runs
@@ -118,6 +119,44 @@ def test_invocation_is_target_scoped [] {
 	assert not equal $first.stdout $base.stdout
 	assert not equal $first.stdout $second.stdout
 	assert equal $base.stdout $unrelated.stdout
+}
+
+def test_declared_environment [] {
+	let tmp = (make-tmp)
+	let m = ($tmp | path join "bayt.build.json")
+	write-manifest $m [] --name build --cmds [
+		{name: compile, srcs: {globs: [], exclude: [], env: [FP_FLAGS]}}
+		{name: package, srcs: {globs: [], exclude: []}}
+	]
+	open $m | insert srcs.env [FP_TOOLCHAIN] | insert env {FP_MODE: debug} | to json | save -f $m
+	hide-env -i FP_FLAGS FP_TOOLCHAIN fp_flags
+	let keys = {||
+		[[] [--cmd compile] [--cmd package]] | each {|args|
+			let r = (run-fp $tmp ["-q" "--manifest" $m ...$args])
+			assert equal $r.exit 0 $r.stderr
+			$r.stdout
+		}
+	}
+	let absent = (do $keys)
+	assert equal $absent (with-env {FP_MODE: "ambient", FP_OTHER: "1"} { do $keys })
+	let empty = (with-env {FP_FLAGS: ""} { do $keys })
+	let flags = (with-env {FP_FLAGS: "a b"} { do $keys })
+	for i in [0 1] {
+		assert not equal ($absent | get $i) ($empty | get $i)
+		assert not equal ($empty | get $i) ($flags | get $i)
+	}
+	assert equal $absent.2 $flags.2
+	let lower = (with-env {fp_flags: "a b"} { do $keys })
+	if $nu.os-info.name == "windows" { assert equal $lower $flags } else { assert equal $lower $absent }
+	let changed = (with-env {FP_TOOLCHAIN: "next"} { do $keys })
+	# Regeneration changes the assignment in the manifest, even without a srcs.env entry.
+	open $m | update env.FP_MODE "release" | to json | save -f $m
+	let reassigned = (do $keys)
+	for i in [0 1 2] {
+		assert not equal ($absent | get $i) ($changed | get $i)
+		assert not equal ($absent | get $i) ($reassigned | get $i)
+	}
+	rm -rf $tmp
 }
 
 def test_unit_settings [] {

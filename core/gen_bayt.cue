@@ -751,14 +751,14 @@ _expandCopy: {
 				// Portable action.
 				// srcs is emitted as the merged list — defaultGlobs
 				// (framework MapAsList) values prepended to globs (user
-				// list). Same for exclude. Downstream emitters see only
-				// the resolved {globs, exclude} shape.
+				// list). Same for exclude.
 				let _targetSrcs = {
+					if t.srcs.env != _|_ {env: t.srcs.env}
 					globs:   list.Concat([(_expandGlobs & {in: t.srcs.defaultGlobs}).out, t.srcs.globs])
 					exclude: list.Concat([(_expandGlobs & {in: t.srcs.defaultExclude}).out, t.srcs.exclude])
 				}
-				srcs:       _targetSrcs
-				outs:       t.outs
+				srcs: _targetSrcs
+				outs: t.outs
 				state: {
 					globs: t.state.globs
 					if t.state.exclude != _|_ if len(t.state.exclude) > 0 {
@@ -874,6 +874,7 @@ _expandCopy: {
 					{
 						for k, v in c if k != "srcs" {(k): v}
 						srcs: {
+							if c.srcs.env != _|_ {env: c.srcs.env}
 							globs:          list.Concat([_targetSrcs.globs, _cmdGlobsExtras, c.srcs.globs])
 							exclude:        list.Concat([_targetSrcs.exclude, _cmdExcludeExtras, c.srcs.exclude])
 							defaultGlobs:   [if c.srcs.defaultGlobs == null {null}, c.srcs.defaultGlobs][0]

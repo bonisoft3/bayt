@@ -44,7 +44,7 @@ When a target sets `dockerfile.from: null` and `compose.image` without `compose.
     shell:    *"exec" | "nu" | "sh" | "bash" | "pwsh" | …
     do?:      string                // host form; omit for a RUN-only cmd
     stop:     *false | bool
-    srcs:     {globs, defaultGlobs, exclude, defaultExclude}   // additive; per-cmd stamps
+    srcs:     {globs, defaultGlobs, exclude, defaultExclude, env?}   // additive; per-cmd stamps
     windows?: {do?, shell?}         // OS axis: each fully overrides do/shell
     linux?:   {do?, shell?}
     darwin?:  {do?, shell?}
@@ -320,6 +320,43 @@ only lists the files faster. Symbolic links hash their target path and, for a
 file, its contents. Directory link contents belong to a separately declared
 source dependency. The stamp needs only nushell, so it runs in containers, on
 Windows and in air-gapped CI.
+
+**Environment inputs.** Use `env` to assign values and `srcs.env` to declare
+which variables Bayt reads from the environment when computing the key.
+
+```cue
+targets: build: {
+    env: MODE: "release"
+    srcs: env: ["TOOLCHAIN"]
+    cmd: compile: {do: "cargo build --release", srcs: env: ["RUSTFLAGS"]}
+}
+```
+
+Changing a fixed assignment such as `MODE` changes the generated manifest,
+which Bayt hashes for every command. Go Task treats that assignment as a
+default. Include `MODE` in `srcs.env` if caller overrides should also
+invalidate the cache. If a consumer assigns a variable that a dependency
+reads, Bayt waits for the dependency's stamp before deciding whether to
+reuse the consumer's result. If the dependency has no usable stamp (for
+example, it sets `taskfile.incremental: false`), Bayt runs the consumer
+without reusing or publishing a result under the masked input.
+
+Bayt reads the environment at fingerprint time. If a command activates
+tools with `mise x` and changes the environment after that point, declare
+the configuration files that control activation as source inputs.
+
+Every command inherits the target's input names. A command's own names
+affect its stamp and the aggregate target key. Changing `RUSTFLAGS` here
+leaves sibling command stamps valid. An unset variable differs from an
+empty string. The manifest stores only the names of ambient inputs.
+Bayt hashes name/value
+pairs when checking stamps, walking dependencies and looking up cached results.
+
+Bayt also includes these inputs in image plans and run stamps. Declare
+host-only settings on the host target to avoid invalidating an image plan.
+`srcs.env` does not pass values into a container or change BuildKit's layer
+inputs. Wire build arguments separately. Keep secrets out of `srcs.env`
+and use secret mounts. Published keys can reveal guessable values.
 
 An interactive caller can set `BAYT_INVOCATION` to JSON containing `manifest`
 (the absolute manifest path) and `value` (its arguments and execution options).

@@ -489,6 +489,32 @@ def dep-stamp-trusted? [d: record, docker: bool, all_cmds: bool, walk: bool]: no
   } else { false }
 }
 
+# Task applies a consumer's env to its if: check but not to its deps.
+# A masked input cannot be reconstructed until the producer stamps it.
+export def masks-dep-input [target: record, --before-deps]: nothing -> bool {
+  let assignments = $target.assignments
+  if ($assignments | is-empty) { return false }
+  mut pending = $target.deps
+  mut seen = []
+  while ($pending | is-not-empty) {
+    let d = ($pending | first)
+    $pending = ($pending | skip 1)
+    if $d.view in ["srcs" "bayt"] or $d.manifest in $seen or not ($d.manifest | path exists) { continue }
+    $seen = ($seen | append $d.manifest)
+    let producer = (resolve-manifest $d.manifest)
+    if not $before_deps and $producer.incremental and (dep-stamp-trusted? $d false false false) {
+      if (open --raw $d.stamp | str trim | is-not-empty) { continue }
+    }
+    if ($producer.env_names | any {|name|
+      if $nu.os-info.name == "windows" {
+        ($assignments | get -o --ignore-case $name) != null
+      } else { $name in $assignments }
+    }) { return true }
+    $pending = ($pending ++ $producer.deps)
+  }
+  false
+}
+
 def needs-own-walk [r: record]: nothing -> bool {
   if ($r.paths? == null) { return true }
   let proj = ($r.project | path expand)
@@ -937,6 +963,7 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
       })
     })
     {
+      env: ($m.cmds | each { |c| $c.srcs.env? | default [] } | flatten)
       stamp_name: $m.name
       srcs:       ($m.srcs.globs   ++ ($m.cmds | each { |c| $c.srcs.globs }   | flatten) | uniq)
       excludes:   ($m.srcs.exclude ++ ($m.cmds | each { |c| $c.srcs.exclude } | flatten) | uniq)
@@ -948,6 +975,7 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
       error make { msg: $"fingerprint: cmd ($cmd) not found in manifest ($manifest)" }
     }
     {
+      env: ($entry.srcs.env? | default [])
       stamp_name: $"($m.name).($cmd)"
       srcs:       $entry.srcs.globs
       excludes:   $entry.srcs.exclude
@@ -960,8 +988,27 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
       [($selected.value | to json --raw | hash sha256)]
     } else { [] }
   }
+  # Keep values out of manifests, per-file reports and the cache's source index.
+  let names = (($m.srcs.env? | default []) ++ $scope.env | uniq | sort)
+  let ambient = if ($names | is-empty) { [] } else {
+    # Go Task supplies the assignment only when the caller did not set the name.
+    # A pre-dependency walk sees the manifest before Task applies that default.
+    let defaults = ($m.env? | default {})
+    let pairs = ($names | each { |name|
+      let value = if $nu.os-info.name == "windows" {
+        $env | get -o --ignore-case $name | default ($defaults | get -o --ignore-case $name)
+      } else {
+        $env | get -o $name | default ($defaults | get -o $name)
+      }
+      [$name $value]
+    })
+    [({env: $pairs} | to json -r | hash sha256)]
+  }
   {
-    invocation: $invocation
+    env_names: $names
+    assignments: ($m.env? | default {})
+    incremental: ($m.taskfile?.incremental? | default true)
+    invocation: ($invocation ++ $ambient)
     unit_test: ($m.name == "test" and ($view | is-empty) and not $all_cmds)
     stamp:      $".task/bayt/($scope.stamp_name).hash"
     # Ignore rules compose from the repo root down, and `up` is already the hop
@@ -1016,6 +1063,7 @@ def merge-inputs [
     stamp_file: $stamp_file
     root:       $m.root
     project:    $m.project
+    assignments: ($m.assignments? | default {})
     deps:       $m.deps
     contexts:   $m.contexts
     invocation: ($m.invocation? | default [])
@@ -1082,6 +1130,11 @@ export def main [
     error make { msg: "fingerprint: at least one path required (positional or --manifest)" }
   }
 
+  if ($merged.stamp_file | is-not-empty) and not $docker and not $all_cmds and (masks-dep-input $merged) {
+    rm -f $merged.stamp_file
+    if $update_stamp { return }
+    exit 1
+  }
   let fp = (manifest-fingerprint $merged $docker $all_cmds)
 
   if not ($merged.stamp_file | is-empty) {

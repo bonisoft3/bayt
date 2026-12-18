@@ -26,6 +26,7 @@ def main [] {
 	test_outs_exclude_under_a_glob_prefix
 	test_hit_restores_and_runs_cmd
 	test_hit_full_restores_without_running
+	test_full_environment_without_outputs
 	test_full_keys_each_cmd_apart
 	test_glob_srcs_reach_the_cache
 	test_cross_dep_without_outs_refuses
@@ -311,6 +312,20 @@ def test_full_keys_each_cmd_apart [] {
 	assert (not ($again.stdout | str contains "ASSETS_RAN")) "a rerun of the same cmd hits its own entry"
 	assert ($fix.project | path join "public" "build" "manifest.json" | path exists) "and restores its outs"
 	print "  ok\n"
+}
+
+def test_full_environment_without_outputs [] {
+	let fix = (make-fixture)
+	open $fix.manifest | insert srcs.env [BUILD_MODE] | update outs.globs [] | to json | save -f $fix.manifest
+	let run = {|mode|
+		let result = with-env {BUILD_MODE: $mode} { run-cache $fix [sh -c "echo ran"] --full }
+		assert equal $result.exit 0
+		$result.stdout | str trim
+	}
+	assert equal (do $run "debug") "ran"
+	assert equal (do $run "release") "ran"
+	assert equal (do $run "debug") ""
+	rm -rf $fix.cache $fix.project
 }
 
 def test_hit_full_restores_without_running [] {
@@ -811,6 +826,7 @@ def test_check_ignores_static_view_deps [] {
 # the dep. Trusting it would reproduce the consumer's old key and skip.
 def test_check_walks_past_stale_dep_stamp [] {
 	print "test check walks past a stale dep stamp..."
+	hide-env -i DEP_COMPILE_FLAGS
 	let fix = (make-fixture)
 	let dep = ($fix.project | path join "libs" "dep")
 	mkdir ($dep | path join ".bayt")
@@ -819,7 +835,8 @@ def test_check_walks_past_stale_dep_stamp [] {
 		name: "build"
 		project: "libs_dep"
 		dir: "libs/dep"
-		srcs: {globs: ["a.txt"], exclude: []}
+		env: {DEP_COMPILE_FLAGS: "release"}
+		srcs: {globs: ["a.txt"], exclude: [], env: [DEP_COMPILE_FLAGS]}
 		outs: {globs: [], exclude: []}
 		state: {globs: []}
 		chainedDeps: []
@@ -837,10 +854,13 @@ def test_check_walks_past_stale_dep_stamp [] {
 	} | to json | save -f $fix.manifest
 
 	# Both built and stamped, as a finished `task` run leaves them.
-	do { cd $dep; ^nu $fingerprint_nu --manifest ($dep | path join ".bayt" "bayt.build.json") --stamp-file .task/bayt/build.hash --update-stamp }
+	with-env {DEP_COMPILE_FLAGS: release} { cd $dep; ^nu $fingerprint_nu --manifest ($dep | path join ".bayt" "bayt.build.json") --stamp-file .task/bayt/build.hash --update-stamp }
 	"built\n" | save -f $fix.output
 	do { cd $fix.project; ^nu $fingerprint_nu --manifest $fix.manifest --stamp-file .task/bayt/test.hash --update-stamp }
 	assert ((run-check $fix --outs-only).exit == 10) "a built, unedited tree should answer 10"
+
+	let reconfigured = with-env {DEP_COMPILE_FLAGS: "-g"} { run-check $fix --outs-only }
+	assert equal $reconfigured.exit 0 "a changed environment must invalidate the consumer before the dep runs"
 
 	# Edit the dep; its stamp is not refreshed until it runs.
 	"v2\n" | save -f ($dep | path join "a.txt")

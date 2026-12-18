@@ -46,7 +46,8 @@ import (
 // `&&` chains — pick a concrete shell.
 #shell: *"exec" | "nu" | "sh" | "bash" | "dash" | "ash" | "zsh" | "fish" | "powershell" | "pwsh" | "cmd"
 
-#_cmdSrcs: {
+#_srcs: {
+	env?:           [...string & =~"^[A-Za-z_][A-Za-z0-9_]*$"]
 	globs:          *[] | [...string]
 	defaultGlobs:   *null | #MapAsList
 	exclude:        *[] | [...string]
@@ -130,19 +131,9 @@ _cmd: {
 	do?:  string
 	stop: *false | bool
 
-	// Per-cmd srcs — additive to the enclosing target's srcs. Same
-	// {globs, defaultGlobs, exclude, defaultExclude} shape as
-	// #target.srcs but defaults to empty, so the simple case (one
-	// fileset per target) doesn't surface this layer.
-	//
-	// Effective cmd srcs (what fingerprint.nu hashes) = target.srcs ∪
-	// cmd.srcs. Use when one target has multiple cmds with diverging
-	// inputs — e.g. pnpm setup runs `mise install` (.mise.toml,
-	// mise.lock) and then `pnpm install` (package.json,
-	// pnpm-lock.yaml); per-cmd srcs let editing package.json
-	// invalidate just the pnpm cmd's stamp instead of the whole
-	// target's.
-	srcs: #_cmdSrcs
+	// A command adds to the target's sources. Its own inputs can
+	// invalidate its stamp without invalidating sibling commands.
+	srcs: #_srcs
 
 	// OS axis — each variant fully overrides do/shell. Same closed
 	// `#shell` set as the top-level field; uniform treatment across
@@ -1145,9 +1136,9 @@ _cacheScopeMax: _cacheTagBudget - (_cacheTagHash + 2)
 	dir:     string
 
 	// --- Portable action (format-agnostic) ---
-	// srcs — input files that invalidate this target. globs+exclude both
-	// project-relative (no `..` escapes — files outside the project dir
-	// belong to a workspace-root project, reached via cross-project deps).
+	// srcs — files and environment names that invalidate this target.
+	// Globs and exclusions are project-relative. Reach files outside the
+	// project through cross-project dependencies on the workspace root.
 	//
 	// Two-position composition for additive lists:
 	//
@@ -1172,12 +1163,7 @@ _cacheScopeMax: _cacheTagBudget - (_cacheTagHash + 2)
 	// the entire stage filesystem flows in (outs irrelevant). For
 	// out-of-tree side effects (toolchain installs at /root/.local/...),
 	// use `dockerfile.from` to inherit the producer stage.
-	srcs: {
-		globs:          *[] | [...string]
-		defaultGlobs:   *null | #MapAsList
-		exclude:        *[] | [...string]
-		defaultExclude: *null | #MapAsList
-	}
+	srcs: #_srcs
 	outs: {
 		globs:   *[] | [...string]
 		exclude: *[] | [...string]

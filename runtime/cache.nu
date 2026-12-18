@@ -33,7 +33,7 @@
 # The contract, and how this per-target cache composes with a tool's own
 # per-task cache: SPEC.md#the-cache.
 
-use ./fingerprint.nu [compute-fingerprint, test-inputs, manifest-fingerprint, manifest-root, outs-present, prep-wax, resolve-manifest, write-stamp]
+use ./fingerprint.nu [compute-fingerprint, test-inputs, manifest-fingerprint, manifest-root, masks-dep-input, outs-present, prep-wax, resolve-manifest, write-stamp]
 use ./ignore.nu [to-regex]
 use ./tools.nu [run-curl, run-oras]
 
@@ -1121,6 +1121,9 @@ def target-cache-spec [manifest: string, m_raw: record]: nothing -> record {
 		# inputs) since non-final cmds bail early and only the final/wrapper layer
 		# publishes the target-wide outs + state.
 		let resolved = (resolve-manifest $manifest "")
+		if (masks-dep-input $resolved) {
+			return {ok: false, msg: "target env masks an unstamped dependency input"}
+		}
 		let fp = (manifest-fingerprint $resolved)
 		let cache_state = ($m_raw.state?.cache? | default false)
 		{
@@ -1388,6 +1391,10 @@ export def "main check" [
 		if (prepare-deps $manifest) { rm -f $stamp_file }
 	}
 	let resolved = (resolve-manifest $manifest)
+	if (masks-dep-input $resolved --before-deps) {
+		if not $outs_only { rm -f $stamp_file }
+		exit 0
+	}
 	let key = (manifest-fingerprint $resolved false false true).hash
 	# resolve-manifest's outs carry state too; a restore brings back outs
 	# only, so a target whose state is missing has to run to rebuild it.
@@ -1433,6 +1440,7 @@ def dep-runs [dep: string, base: string, name: string, dm: record]: nothing -> b
 			let stamp = (".task" | path join "bayt" $"($g.stamp).hash")
 			let r = (resolve-manifest $dep $g.cmd)
 			not (($stamp | path exists)
+				and (not (masks-dep-input $r))
 				and (outs-present $r.outs)
 				and ((open --raw $stamp | str trim) == (manifest-fingerprint $r false false false).hash))
 		}

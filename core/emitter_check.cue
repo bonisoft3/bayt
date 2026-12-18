@@ -12,9 +12,11 @@ _e1: #project & {
 		"setup": {cmd: "builtin": do: "true"}
 		"build": {
 			deps: [":setup"]
-			srcs: globs: ["**/*.rs"]
-			outs: globs: ["target/release/e1"]
-			cmd: "builtin": do: "cargo build --release"
+			srcs: globs:    ["**/*.rs"]
+			outs: globs:    ["target/release/e1"]
+			env: MODE:      "release"
+			srcs: env:      ["TOOLCHAIN"]
+			cmd: "builtin": {do: "cargo build --release", srcs: env: ["RUSTFLAGS"]}
 		}
 		"test": {
 			deps: [":build"]
@@ -31,7 +33,10 @@ _e1_m: (#manifestGen & {project: _e1, depManifests: {}})
 _e1_m: projectManifest: name:     "e1"
 _e1_m: projectManifest: dir:      "plugins/sayt/e1"
 _e1_m: projectManifest: activate: "mise x --"
-_e1_m: files: build: name:    "build"
+_e1_m: files: build: name: "build"
+Tests: emitter: targetEnv:  _e1_m.files.build.srcs.env & ["TOOLCHAIN"]
+Tests: emitter: commandEnv: _e1_m.files.build.cmds[0].srcs.env & ["RUSTFLAGS"]
+Tests: emitter: assignment: _e1_m.files.build.env.MODE & "release"
 _e1_m: files: build: project: "e1"
 _e1_m: files: build: srcs: globs: ["**/*.rs"]
 _e1_m: files: build: outs: globs: ["target/release/e1"]
