@@ -40,6 +40,7 @@ def main [] {
         test_file_symlinks_track_content
     }
 	test_invocation_is_target_scoped
+	test_forced_invocation_discards_stamp
 	test_declared_environment
 	test_unit_settings
 	test_docker_hash_differs_from_content
@@ -119,6 +120,31 @@ def test_invocation_is_target_scoped [] {
 	assert not equal $first.stdout $base.stdout
 	assert not equal $first.stdout $second.stdout
 	assert equal $base.stdout $unrelated.stdout
+}
+
+def test_forced_invocation_discards_stamp [] {
+	let tmp = (make-tmp)
+	let manifest = ($tmp | path expand | path join "bayt.build.json")
+	write-manifest $manifest [] --name build
+	let stamp = ($tmp | path join "build.hash")
+	let args = ["--manifest" $manifest "--stamp-file" $stamp]
+	let invocation = ({manifest: $manifest, value: {args: [], platform: "host"}} | to json -r)
+	with-env {BAYT_CACHE_ENABLED: "false"} {
+		# Disabling the selected gate must leave dependency stamps usable.
+		assert equal (run-fp $tmp [...$args "--update-stamp"]).exit 0
+		assert equal (run-fp $tmp $args).exit 0
+		with-env {BAYT_INVOCATION: $invocation} {
+			with-env {BAYT_CACHE_ENABLED: "true"} {
+				assert equal (run-fp $tmp [...$args "--update-stamp"]).exit 0
+				assert equal (run-fp $tmp $args).exit 0
+			}
+			assert equal (run-fp $tmp $args).exit 1
+			assert not ($stamp | path exists)
+			assert equal (run-fp $tmp [...$args "--update-stamp"]).exit 0
+			assert not ($stamp | path exists)
+		}
+	}
+	rm -rf $tmp
 }
 
 def test_declared_environment [] {

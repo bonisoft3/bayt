@@ -1391,6 +1391,7 @@ export def "main check" [
 		if (prepare-deps $manifest) { rm -f $stamp_file }
 	}
 	let resolved = (resolve-manifest $manifest)
+	if $resolved.force { rm -f $stamp_file; exit 0 }
 	if (masks-dep-input $resolved --before-deps) {
 		if not $outs_only { rm -f $stamp_file }
 		exit 0

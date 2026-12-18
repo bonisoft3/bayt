@@ -1005,6 +1005,7 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
     [({env: $pairs} | to json -r | hash sha256)]
   }
   {
+    force: (($env.BAYT_CACHE_ENABLED? == "false") and (($invocation | is-not-empty) or ($m.name == "test" and not $all_cmds)))
     env_names: $names
     assignments: ($m.env? | default {})
     incremental: ($m.taskfile?.incremental? | default true)
@@ -1067,6 +1068,7 @@ def merge-inputs [
     deps:       $m.deps
     contexts:   $m.contexts
     invocation: ($m.invocation? | default [])
+    force: ($m.force? | default false)
     unit_test: ($m.unit_test? | default false)
     paths:      (($m.paths ++ $paths) | uniq)
     excludes:   (($m.excludes ++ $cli_ex) | uniq)
@@ -1130,7 +1132,9 @@ export def main [
     error make { msg: "fingerprint: at least one path required (positional or --manifest)" }
   }
 
-  if ($merged.stamp_file | is-not-empty) and not $docker and not $all_cmds and (masks-dep-input $merged) {
+  if ($merged.stamp_file | is-not-empty) and ($merged.force or (
+    not $docker and not $all_cmds and (masks-dep-input $merged)
+  )) {
     rm -f $merged.stamp_file
     if $update_stamp { return }
     exit 1
@@ -1138,11 +1142,6 @@ export def main [
   let fp = (manifest-fingerprint $merged $docker $all_cmds)
 
   if not ($merged.stamp_file | is-empty) {
-    if $merged.unit_test and ($env.BAYT_CACHE_ENABLED? == "false") {
-      if $update_stamp { return }
-      rm -f $merged.stamp_file
-      exit 1
-    }
     if $update_stamp {
       write-stamp $merged.stamp_file $fp.hash
     } else {

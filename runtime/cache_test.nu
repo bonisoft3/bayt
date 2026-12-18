@@ -459,6 +459,10 @@ def test_check_hit_restores_and_stamps [] {
 	rm -rf $fix.cache
 	let again = (run-check $fix --outs-only)
 	assert ($again.exit == 10) $"a matching stamp should answer 10 without the cache: ($again.exit)"
+	with-env {BAYT_CACHE_ENABLED: "false"} {
+		assert equal (run-check $fix --outs-only).exit 0
+		assert not ($stamp | path exists)
+	}
 	print "  ok\n"
 }
 
