@@ -22,7 +22,23 @@ say:
   build:
     do: "nu tests/bayt_test.nu"
   test:
-    do: 'hide-env -i BAYT_CACHE_URL BAYT_CACHE_TOKEN BAYT_CACHE_REGISTRY BAYT_CACHE_ENABLED; glob "**/*_test.nu" | par-each { |t| let r = (do { ^nu $t } | complete); print $"($r.stdout)($r.stderr)"; $r.exit_code } | math max | exit $in'
+    unitCache:
+      runtime: runtime/cache.nu
+      root: .
+      sources:
+        - "core/**"
+        - "runtime/**"
+        - "stacks/**"
+        - "tests/**"
+        - "cue.mod/**"
+        - "Dockerfile"
+        - "Dockerfile.runtime"
+    rulemap:
+      builtin:
+        unit: {seeded: false}
+        stop: true
+        cmds:
+          - do: 'hide-env -i BAYT_CACHE_URL BAYT_CACHE_TOKEN BAYT_CACHE_REGISTRY BAYT_CACHE_ENABLED; glob "**/*_test.nu" | par-each { |t| let r = (do { ^nu $t } | complete); print $"($r.stdout)($r.stderr)"; $r.exit_code } | math max | exit $in'
   integrate:
     do: 'hide-env -i BAYT_CACHE_URL BAYT_CACHE_TOKEN BAYT_CACHE_REGISTRY BAYT_CACHE_ENABLED; glob "**/*_it.nu" | par-each { |t| let r = (do { ^nu $t } | complete); print $"($r.stdout)($r.stderr)"; $r.exit_code } | math max | exit $in'
   # The frontend digest is stated in both images, in the arg every generated
