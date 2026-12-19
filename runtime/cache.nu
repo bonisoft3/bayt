@@ -1143,6 +1143,37 @@ def target-cache-spec [manifest: string, m_raw: record]: nothing -> record {
 	}
 }
 
+# `cache.nu probe` — whether the cache holds each target's entry, leaving the
+# workspace untouched: no restore, no stamp. A CI planner
+# asks it before starting a job whose every target would hit, which then only
+# replays the cache. The key is the one `run` looks up and stores
+# (target-cache-spec, BAYT_INVOCATION included), so a hit here is a hit
+# there. Prints one JSON row per manifest, {manifest, key, hit}; a target
+# `run` would not look up (cache off, remote mode none or deps-only, a masked
+# dep input, a key that does not compute) or a failed lookup reads as a miss.
+# Exits 10 when every manifest hits, 0 otherwise.
+export def "main probe" [...manifests: string] {
+	if ($manifests | is-empty) { error make { msg: "cache.nu probe: at least one manifest required" } }
+	let rows = ($manifests | each { |manifest|
+		let miss = {manifest: $manifest, key: "", hit: false}
+		if not (cache-enabled) or not ($manifest | path exists) { return $miss }
+		let m = (open --raw $manifest | from json)
+		if (is-remote-backend) and ((remote-mode $m) != "readwrite") { return $miss }
+		let spec = (target-cache-spec $manifest $m)
+		if not $spec.ok {
+			print -e $"BAYT_CACHE probe: ($manifest): ($spec.msg)"
+			return $miss
+		}
+		let hit = try { backend-has $spec.project $spec.target $spec.key } catch { |e|
+			print -e $"BAYT_CACHE warn: probe failed for ($spec.key): ($e.msg)"
+			false
+		}
+		{manifest: $manifest, key: $spec.key, hit: $hit}
+	})
+	print ($rows | to json --raw)
+	exit (if ($rows | all { |r| $r.hit }) { 10 } else { 0 })
+}
+
 # `cache.nu restore-deps` — materialize upstream `state.cache: true` deps
 # without running a wrapped command.
 export def "main restore-deps" [
