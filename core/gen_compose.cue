@@ -1086,7 +1086,7 @@ _copyParents: {
 				for l in _userLine {l},
 				for l in _healthcheckLine {l},
 			],
-			[if t.dockerfile.finalCopy != _|_ if len(t.dockerfile.finalCopy) > 0 {"FROM scratch AS \(t.name)"}, if t.dockerfile.finalCopy != _|_ for p in t.dockerfile.finalCopy {"COPY --from=\(_stage) \(p) \(p)"}],
+			[if t.dockerfile.finalCopy != _|_ if len(t.dockerfile.finalCopy) > 0 {"FROM scratch AS \(t.name)"}, if t.dockerfile.finalCopy != _|_ for p in t.dockerfile.finalCopy {"COPY --from=\(_stage) \(p) \(p)"}, if t.dockerfile.finalCopy != _|_ if len(t.dockerfile.finalCopy) > 0 {"USER 65534:65534"}],
 		])
 		out: string
 		out: strings.Join(_lines, "\n") + "\n"
@@ -1214,10 +1214,12 @@ _copyParents: {
 				"ARG SOURCE_DATE_EPOCH",
 				"ARG BAYT_CLAMP=1",
 				"RUN if [ \"${BAYT_CLAMP:-1}\" != 0 ]; then \(_clamp); fi",
+				"USER 65534:65534",
 				"FROM scratch AS \(stage)",
 				"COPY --from=\(ctxsStage) /monorepo /monorepo",
 			],
 			depLines,
+			["USER 65534:65534"],
 		]), "\n") + "\n"
 	}
 

@@ -219,3 +219,24 @@ _u8_dc:         (#dockerComposeGen & {project: _u8, depManifests: {}})
 _u8_df:         _u8_dc.dockerfiles.app
 _u8_copy_check: strings.Contains(_u8_df, "COPY --chown=65534:65534 venv /venv") & true
 _u8_user_check: strings.Contains(_u8_df, "USER 65534:65534") & true
+
+// --- U9: Synthetic clamp-flatten and finalCopy stages emit non-root USER
+_u9: #project & {
+	name: "u9"
+	dir:  "u9"
+	targets: {
+		"app": {
+			srcs: globs: ["src/**"]
+			outs: globs: []
+			dockerfile: {
+				busybox
+				user: #users.nobody
+				finalCopy: ["/app/bin"]
+			}
+		}
+	}
+}
+_u9_df:              (#dockerComposeGen & {project: _u9, depManifests: {}}).dockerfiles.app
+_u9_final_check:     strings.Contains(_u9_df, "FROM scratch AS app\nCOPY --from=app_build /app/bin /app/bin\nUSER 65534:65534\n") & true
+_u9_ctxs_check:      strings.Contains(_u9_df, "USER 65534:65534\nFROM scratch AS app_srcs\n") & true
+_u9_srcs_user_check: strings.HasSuffix(_u9_df, "\nUSER 65534:65534\n") & true
