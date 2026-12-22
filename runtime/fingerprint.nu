@@ -108,28 +108,25 @@ def tree-root [dir: string]: nothing -> string {
   $top.stdout | str trim | path expand
 }
 
-# The `path:` tools the mise files among a target's inputs name. A pinned tool
-# reaches the key through its lock entry; a path tool has none, so its tree is
-# its version (the monorepo's mise.local.toml names the platform's trees).
-def path-tool-dirs [files: list<string>, project: string]: nothing -> list<string> {
-  $files
-  | where { |p| ($p | path basename) =~ '^\.?mise(\.[A-Za-z0-9_-]+)?\.toml$' }
-  | each { |f|
-      let full = ($project | path join $f)
-      let base = ($full | path dirname)
-      (open --raw $full | from toml | get -o tools | default {}) | transpose name spec | each { |t|
-        let kind = ($t.spec | describe)
-        let version = if $kind == "string" { $t.spec } else if ($kind | str starts-with "record") { $t.spec | get -o version | default "" } else { "" }
-        if not ($version | str starts-with "path:") { null } else {
-          let dir = ($base | path join ($version | str substring 5..) | path expand)
-          if ($dir | path type) != "dir" {
-            error make { msg: $"fingerprint: ($f) names tool ($t.name) at ($version), which is no directory" }
-          }
-          $dir
-        }
-      } | compact
+# A checkout may bind an input to a public :srcs view outside the
+# portable project. Match actual files after per-command exclusions.
+def local-sources [project: string, files: list<string>] {
+  let local = ($project | path join bayt.local.json)
+  if not ($local | path exists) { return [] }
+  open --raw $local | from json | get srcs | each { |dep|
+    let pattern = ($dep.inputs | each { |g| to-regex $g docker } | str join "|")
+    if ($pattern | is-empty) { error make { msg: $"fingerprint: empty inputs in ($local)" } }
+    if ($files | any { |f| $f =~ $pattern }) {
+      let dir = ($project | path join $dep.dir | path expand)
+      let manifest = ($dir | path join .bayt $"bayt.($dep.target).json")
+      let view = (open --raw $manifest | from json | get synthetics.srcs)
+      if $view.visibility != "public" {
+        error make { msg: $"fingerprint: private source view in ($manifest)" }
+      }
+      let roots = ($view.outs.globs | where { |p| not (is-glob $p) } | each { |p| $dir | path join $p | path expand })
+      {manifest: $manifest, view: "srcs", dir: $view.dir, roots: $roots}
     }
-  | flatten
+  } | uniq
 }
 
 # compute-fingerprint — file enumeration + hashing in one pass.
@@ -202,7 +199,9 @@ def expand-src-group [
   project: string
   trees: record
 ]: nothing -> list<string> {
-  let gpaths = $paths
+  let gpaths = if $nu.os-info.name == "windows" {
+    $paths | each {|p| $p | str replace -a '\' '/' }
+  } else { $paths }
   let globs = ($gpaths | where { |p| is-glob $p })
   let plain = ($gpaths | where { |p| not (is-glob $p) })
   # A directory names its whole subtree, so it joins the glob side and the
@@ -286,10 +285,12 @@ def compute-fingerprint-pure [
   dep_hashes: list<string> = []
   index: record = {}
   trees: record = {}            # scope -> enumeration, built once per invocation
-  seen: list<string> = []       # path-tool trees already on the chain above
-  indexes: record = {}          # root -> stat index, shared across closures and path tools
+  explicit: bool = false        # a bound tool view already owns its dependencies
+  indexes: record = {}          # root -> stat index, shared across closures and local sources
   dirty: record = {}            # root -> newly hashed stat entries awaiting top-level flush
   src_groups: list<record> = [] # optional per-command {paths, excludes} groups unioned independently
+  memo: record = {}
+  trees_by_root: record = {}
 ]: nothing -> record {
   let root_exp = ($root | path expand)
   let proj_exp = ($project | path expand)
@@ -299,28 +300,28 @@ def compute-fingerprint-pure [
     error make { msg: $"fingerprint: no files found for: ($paths | str join ' ')" }
   }
 
-  # A tree a path tool names is an input, as a pinned tool's lock entry is:
-  # its own closure, content only, from its repository's root, with its own
-  # stamps and index never among its files. The trees under one root are
-  # enumerated together (one git call set, not one per tree), and one a tree
-  # above already closes over is not walked again.
-  let cue = if ($seen | is-empty) and ($files | any { |f| $f | str ends-with ".cue" }) {
+  let bindings = if not $explicit { local-sources $proj_exp $files } else { [] }
+  let local = (dep-hashes $bindings false $memo false true {} $indexes $trees_by_root $dirty true)
+  if not $local.ok { error make {msg: $local.err} }
+  let cue = if (not $explicit) and ($files | any { |f| $f | str ends-with ".cue" }) {
     cue-inputs $proj_exp
   } else { {hashes: [], trees: []} }
-  let tools = (path-tool-dirs $files $project
-    | append $cue.trees
+  # A replacement covered by a source view must respect its exclusions.
+  # Unrelated CUE replacements still contribute their own trees.
+  let covered = ($bindings | each { |b| $b.roots } | flatten)
+  let tools = ($cue.trees
     | uniq
     | sort
-    | where { |dir| $dir not-in $seen }
+    | where { |dir| $dir not-in $covered }
     | each { |dir| {dir: $dir, root: (tree-root $dir)} })
-  mut cur_indexes = $indexes
-  mut cur_dirty = $dirty
-  mut tool_hashes = $cue.hashes
+  mut cur_indexes = $local.indexes
+  mut cur_dirty = $local.dirty
+  mut tool_hashes = ($cue.hashes ++ $local.hashes)
   for g in ($tools | group-by root | transpose root group) {
     let g_root = ($g.root | path expand)
     let planned = (enumerate-scopes $g_root ($g.group | each { |t| $t.dir | path relative-to $g_root }))
     for t in $g.group {
-      let tfp = (compute-fingerprint-pure ["**/*"] [".task/**"] false $g_root $t.dir [] {} $planned ($seen ++ ($tools | get dir)) $cur_indexes $cur_dirty)
+      let tfp = (compute-fingerprint-pure ["**/*"] [".task/**"] false $g_root $t.dir [] {} $planned true $cur_indexes $cur_dirty)
       $tool_hashes ++= [$tfp.hash]
       $cur_indexes = $tfp.indexes
       $cur_dirty = $tfp.dirty
@@ -378,7 +379,7 @@ def compute-fingerprint-pure [
     let dep_list = ($dep_hashes | sort | str join "\n")
     let context = $"(platform-key)\n($dep_list)"
     let hash = ($"($context)\n($file_list)" | hash sha256)
-    return {hash: $hash, hash_context: ($context | hash sha256), inputs: $inputs, updates: $updates, indexes: $cur_indexes, dirty: $cur_dirty}
+    return {hash: $hash, hash_context: ($context | hash sha256), inputs: $inputs, updates: $updates, indexes: $cur_indexes, dirty: $cur_dirty, memo: $local.memo, trees_by_root: $local.trees_by_root}
   }
 
   let xtool = (xattr-tool)
@@ -413,7 +414,7 @@ def compute-fingerprint-pure [
   let dep_list = ($dep_hashes | sort | str join "\n")
   let hash = ($"(platform-key)\n($dep_list)\n($file_list)" | hash sha256)
   let inputs = ($enriched | each { |it| {$it.path: ($it | reject path)} } | into record)
-  {hash: $hash, inputs: $inputs, updates: $updates, indexes: $cur_indexes, dirty: $cur_dirty}
+  {hash: $hash, inputs: $inputs, updates: $updates, indexes: $cur_indexes, dirty: $cur_dirty, memo: $local.memo, trees_by_root: $local.trees_by_root}
 }
 
 export def compute-fingerprint [
@@ -425,10 +426,10 @@ export def compute-fingerprint [
   dep_hashes: list<string> = []
   index: record = {}
   trees: record = {}
-  seen: list<string> = []
+  explicit: bool = false
   indexes: record = {}
 ]: nothing -> record {
-  let res = (compute-fingerprint-pure $paths $excludes $docker $root $project $dep_hashes $index $trees $seen $indexes {})
+  let res = (compute-fingerprint-pure $paths $excludes $docker $root $project $dep_hashes $index $trees $explicit $indexes {})
   flush-indexes $res.dirty
   $res
 }
@@ -621,8 +622,10 @@ export def closure-hash-try [
   indexes: record = {}
   trees_by_root: record = {}
   dirty: record = {}
+  bound: bool = false
 ]: nothing -> record {
   let base = if ($view | is-empty) { $manifest } else { $"($manifest)!($view)" }
+  let base = if $bound { $"bound:($base)" } else { $base }
   let base = if $all_cmds { $"($base)+cmds" } else { $base }
   let key = if ($cmd | is-empty) { $base } else { $"($base)#($cmd)" }
   let key_cp = ([$key] | into cell-path)
@@ -670,7 +673,7 @@ export def closure-hash-try [
     return {ok: false, err: $sr.err, hash: "", memo: $memo, index: $ri.index, indexes: $ri.indexes, dirty: $dirty, trees_by_root: $sr.trees_by_root}
   }
   let dr = (try {
-    dep-hashes $r.deps $docker $memo $all_cmds $walk {} $ri.indexes $sr.trees_by_root $dirty
+    dep-hashes $r.deps $docker $memo $all_cmds $walk {} $ri.indexes $sr.trees_by_root $dirty $bound
   } catch { |err|
     {ok: false, err: ($err.rendered? | default $err.msg), hashes: [], memo: $memo, indexes: $ri.indexes, dirty: $dirty, trees_by_root: $sr.trees_by_root}
   })
@@ -688,7 +691,7 @@ export def closure-hash-try [
   }
   let ctx = $ctx_res.ctx
   let tail = (try {
-    let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ $r.invocation) {} $root_trees [] $ctx.indexes $ctx.dirty ($r.src_groups? | default []))
+    let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ $r.invocation) {} $root_trees $bound $ctx.indexes $ctx.dirty ($r.src_groups? | default []) $dr.memo $dr.trees_by_root)
     {ok: true, own: $own}
   } catch { |err|
     {ok: false, err: ($err.rendered? | default $err.msg)}
@@ -702,11 +705,11 @@ export def closure-hash-try [
     ok: true
     err: ""
     hash: $tail.own.hash
-    memo: ($dr.memo | upsert $key_cp $tail.own.hash)
+    memo: ($tail.own.memo | upsert $key_cp $tail.own.hash)
     index: $next_idx
     indexes: $tail.own.indexes
     dirty: $tail.own.dirty
-    trees_by_root: $dr.trees_by_root
+    trees_by_root: $tail.own.trees_by_root
   }
 }
 
@@ -756,10 +759,16 @@ export def manifest-fingerprint [r: record, docker: bool = false, all_cmds: bool
   if not $dr.ok { error make { msg: $dr.err } }
   let root_trees = (($dr.trees_by_root | get $root_cp).trees)
   let ctx = (context-hashes ($r.contexts? | default []) $docker $root_exp {} $root_trees $dr.indexes $dr.dirty)
-  let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ ($r.invocation? | default [])) {} $root_trees [] $ctx.indexes $ctx.dirty ($r.src_groups? | default []))
+  # The gate sees the full environment. Its groups reintroduce their own
+  # keys after the shared sources and dependency hashes have been computed.
+  let unit = ($r.unit_test? == true) and not $docker and not $all_cmds
+  let invocation = if $unit { $r.unit_invocation? | default $r.invocation } else { $r.invocation? | default [] }
+  let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ $invocation) {} $root_trees false $ctx.indexes $ctx.dirty ($r.src_groups? | default []) $dr.memo $dr.trees_by_root)
   flush-indexes $own.dirty
-  if ($r.unit_test? == true) and not $docker and not $all_cmds {
-    return ($own | update hash ([$own.hash (test-inputs)] | to json -r | hash sha256))
+  if $unit {
+    let pairs = (environment-pairs ($r.env_names? | default []) ($r.assignments? | default {}))
+    let keys = ($pairs | each {|pair| {($pair.0): ($pair | to json -r | hash sha256)} } | into record)
+    return ($own | insert unit_env $keys | update hash ([$own.hash $keys (test-inputs)] | to json -r | hash sha256))
   }
   $own
 }
@@ -772,7 +781,7 @@ def context-hashes [dirs: list<string>, docker: bool, root: string, index: recor
   mut cur_dirty = $dirty
   mut hashes = []
   for d in $dirs {
-    let fp = (compute-fingerprint-pure ["**/*"] [] $docker $root ($root | path join $d) [] $index $trees [] $cur_indexes $cur_dirty)
+    let fp = (compute-fingerprint-pure ["**/*"] [] $docker $root ($root | path join $d) [] $index $trees false $cur_indexes $cur_dirty)
     $hashes ++= [$fp.hash]
     $cur_indexes = $fp.indexes
     $cur_dirty = $fp.dirty
@@ -788,7 +797,7 @@ def context-hashes [dirs: list<string>, docker: bool, root: string, index: recor
 # Only the narrow content flavor is memoized: a stamp records whichever scope
 # wrote it, and every stamped call the generated Taskfiles emit is content-only
 # and cmd-scoped.
-def dep-hashes [nodes: list<record>, docker: bool, memo: record, all_cmds: bool = false, walk: bool = false, index: record = {}, indexes: record = {}, trees_by_root: record = {}, dirty: record = {}]: nothing -> record {
+def dep-hashes [nodes: list<record>, docker: bool, memo: record, all_cmds: bool = false, walk: bool = false, index: record = {}, indexes: record = {}, trees_by_root: record = {}, dirty: record = {}, bound: bool = false]: nothing -> record {
   if ($nodes | is-empty) { return {ok: true, err: "", hashes: [], memo: $memo, indexes: $indexes, dirty: $dirty, trees_by_root: $trees_by_root} }
 
   mut cur_memo = $memo
@@ -804,7 +813,7 @@ def dep-hashes [nodes: list<record>, docker: bool, memo: record, all_cmds: bool 
       if not ($d.manifest | path exists) {
         return {ok: false, err: $"fingerprint: dep manifest not found: ($d.manifest)", hashes: [], memo: $cur_memo, indexes: $cur_indexes, dirty: $cur_dirty, trees_by_root: $cur_tbr}
       }
-      let res = (closure-hash-try $d.manifest "" $docker $cur_memo $d.view $all_cmds $walk {} null null $cur_indexes $cur_tbr $cur_dirty)
+      let res = (closure-hash-try $d.manifest "" $docker $cur_memo $d.view $all_cmds $walk {} null null $cur_indexes $cur_tbr $cur_dirty $bound)
       $cur_memo = $res.memo
       $cur_indexes = $res.indexes
       $cur_dirty = $res.dirty
@@ -850,12 +859,24 @@ export def manifest-root [manifest: string, dir: string]: nothing -> string {
 # An unpinned local exploration reuses its last success until inputs change.
 # Keep unset distinct from an explicit empty filter or fuel.
 export def test-inputs [] {
-  let explicit = ($env.BATTERY_SEED? | default "")
-  let seed = if ($explicit | is-empty) { $env.GITHUB_SHA? | default "" } else { $explicit }
-  let options = ([MECHA_GENERATED_FUEL CORTEX_FAST_GENERATED_FUEL HOST_GENERATED_FUEL HOST_BATTERY_PROFILE HOST_WORKERS CASE_FILTER MECHA_SQL_SOURCE NATIVE_Z3_VERSION] | each {|name|
-    {name: $name, value: ($env | get -o $name)}
-  })
+  let seeds = (environment-pairs [BATTERY_SEED GITHUB_SHA] | into record)
+  let explicit = ($seeds.BATTERY_SEED | default "")
+  let seed = if ($explicit | is-empty) { $seeds.GITHUB_SHA | default "" } else { $explicit }
+  let options = (environment-pairs [MECHA_GENERATED_FUEL CORTEX_FAST_GENERATED_FUEL HOST_GENERATED_FUEL HOST_BATTERY_PROFILE HOST_WORKERS CASE_FILTER MECHA_SQL_SOURCE NATIVE_Z3_VERSION]
+    | each {|pair| {name: $pair.0, value: $pair.1} })
   {seed: $seed, options: $options}
+}
+
+# Task assigns defaults only when the caller did not supply a value.
+export def environment-pairs [names: list<string>, defaults: record = {}] {
+  ($names | each { |name|
+    let value = if $nu.os-info.name == "windows" {
+      $env | get -o --ignore-case $name | default ($defaults | get -o --ignore-case $name)
+    } else {
+      $env | get -o $name | default ($defaults | get -o $name)
+    }
+    [$name $value]
+  })
 }
 
 export def resolve-manifest [manifest: string, cmd: string = "", view: string = "", all_cmds: bool = false]: nothing -> record {
@@ -990,20 +1011,8 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
   }
   # Keep values out of manifests, per-file reports and the cache's source index.
   let names = (($m.srcs.env? | default []) ++ $scope.env | uniq | sort)
-  let ambient = if ($names | is-empty) { [] } else {
-    # Go Task supplies the assignment only when the caller did not set the name.
-    # A pre-dependency walk sees the manifest before Task applies that default.
-    let defaults = ($m.env? | default {})
-    let pairs = ($names | each { |name|
-      let value = if $nu.os-info.name == "windows" {
-        $env | get -o --ignore-case $name | default ($defaults | get -o --ignore-case $name)
-      } else {
-        $env | get -o $name | default ($defaults | get -o $name)
-      }
-      [$name $value]
-    })
-    [({env: $pairs} | to json -r | hash sha256)]
-  }
+  let pairs = (environment-pairs $names ($m.env? | default {}))
+  let ambient = if ($pairs | is-empty) { [] } else { [({env: $pairs} | to json -r | hash sha256)] }
   let test = ($m.name == "test" or ($m.cache?.test? | default false))
   {
     force: (($env.BAYT_CACHE_ENABLED? == "false") and (($invocation | is-not-empty) or ($test and not $all_cmds)))
@@ -1011,6 +1020,7 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
     assignments: ($m.env? | default {})
     incremental: ($m.taskfile?.incremental? | default true)
     invocation: ($invocation ++ $ambient)
+    unit_invocation: $invocation
     unit_test: ($m.name == "test" and ($view | is-empty) and not $all_cmds)
     stamp:      $".task/bayt/($scope.stamp_name).hash"
     # Ignore rules compose from the repo root down, and `up` is already the hop
@@ -1069,6 +1079,8 @@ def merge-inputs [
     deps:       $m.deps
     contexts:   $m.contexts
     invocation: ($m.invocation? | default [])
+    unit_invocation: ($m.unit_invocation? | default [])
+    env_names: ($m.env_names? | default [])
     force: ($m.force? | default false)
     unit_test: ($m.unit_test? | default false)
     paths:      (($m.paths ++ $paths) | uniq)

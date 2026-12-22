@@ -25,7 +25,7 @@ def main [] {
 	# determinism + sensitivity
 	test_a_synthetic_dep_resolves_from_its_parent
 	test_a_compiler_source_view_invalidates_generation
-	test_a_path_tool_tree_is_part_of_the_toolchain
+	test_local_source_views
 	test_cue_replacement_above_project
 	test_an_unemitted_srcs_view_contributes_nothing
 	test_an_unemitted_other_view_is_an_error
@@ -224,29 +224,85 @@ def test_a_compiler_source_view_invalidates_generation [] {
 	assert not equal $before.stdout $after.stdout
 }
 
-# A `path:` tool has no lock entry to reach the key through: its tree is the
-# toolchain. An app's generate read "up to date" across edits to the compiler
-# tree its mise.local.toml named.
-def test_a_path_tool_tree_is_part_of_the_toolchain [] {
-	let tmp = (make-tmp)
-	let app = ($tmp | path join "app")
-	mkdir ($app | path join ".bayt") ($tmp | path join "tool") ($tmp | path join "other")
-	"old compiler" | save ($tmp | path join "tool/compiler.ts")
-	"other tool" | save ($tmp | path join "other/main.ts")
-	"[tools]\n\"github:x/tool\" = \"path:../tool\"\n\"github:x/other\" = { version = \"path:../other\" }\n\"github:x/pinned\" = \"1.2.3\"\n" | save ($app | path join "mise.local.toml")
-	write-manifest ($app | path join ".bayt/bayt.generate.json") ["mise.local.toml"] --name generate
-	let before = (run-fp $app ["-q" "--manifest" ".bayt/bayt.generate.json"])
-	let again = (run-fp $app ["-q" "--manifest" ".bayt/bayt.generate.json"])
-	"new compiler" | save -f ($tmp | path join "tool/compiler.ts")
-	let after = (run-fp $app ["-q" "--manifest" ".bayt/bayt.generate.json"])
-	"new other" | save -f ($tmp | path join "other/main.ts")
-	let other = (run-fp $app ["-q" "--manifest" ".bayt/bayt.generate.json"])
-	rm -rf $tmp
-	for r in [$before $again $after $other] { assert equal $r.exit 0 $r.stderr }
-	# The index the first walk wrote under the tree is not one of its files.
-	assert equal $before.stdout $again.stdout
-	assert not equal $before.stdout $after.stdout
-	assert not equal $after.stdout $other.stdout
+def bind-compiler [app: path, dir: string, inputs: list<string>] {
+  {srcs: [{dir: $dir, target: "compiler", inputs: $inputs}]} | to json | save ($app | path join bayt.local.json)
+}
+
+def test_local_source_views [] {
+  let tmp = (make-tmp)
+  let app = ($tmp | path join app)
+  let owner = ($tmp | path join .bayt bayt.compiler.json)
+  mkdir ($app | path join .bayt) ($tmp | path join .bayt) ($tmp | path join tool docs)
+  "old compiler" | save ($tmp | path join tool compiler.ts)
+  "one" | save ($tmp | path join tool docs readme.md)
+  '[tools]
+"example" = "path:../tool"' | save ($app | path join mise.local.toml)
+  "unrelated" | save ($app | path join private.txt)
+  write-manifest ($app | path join ".bayt/bayt.generate.json") ["mise.local.toml"] --name generate
+  let key = {||
+    let r = (run-fp $app ["-q" "--manifest" ".bayt/bayt.generate.json"])
+    assert equal $r.exit 0 $r.stderr
+    $r.stdout
+  }
+  let pinned = (do $key)
+  "new compiler" | save -f ($tmp | path join tool compiler.ts)
+  assert equal (do $key) $pinned
+  bind-compiler $app ".." []
+  let empty = (run-fp $app ["-q" "--manifest" ".bayt/bayt.generate.json"])
+  assert not equal $empty.exit 0
+  assert ($empty.stderr | str contains "empty inputs")
+  rm ($app | path join bayt.local.json)
+  bind-compiler $app ".." ["mise.local.toml", "**/*.cue"]
+  let missing = (run-fp $app ["-q" "--manifest" ".bayt/bayt.generate.json"])
+  assert not equal $missing.exit 0
+  write-synthetic-owner $owner --name compiler --view-srcs ["tool"]
+  let view = (open $owner | update synthetics.srcs.outs.exclude ["**/docs/**"])
+  $view | to json | save -f $owner
+  let local = (do $key)
+  assert not equal $pinned $local
+  # Image targets reach the checkout binding only through a source view.
+  write-synthetic-owner ($app | path join .bayt bayt.setup.json) --name setup --view-srcs ["mise.local.toml"]
+  let ci = ($app | path join .bayt bayt.ci.json)
+  write-manifest $ci ["private.txt"] --name ci --deps [{name: "setup_srcs", dir: ""}]
+  let image = {||
+    let result = (closure-hash-try $ci "" false {} "" true false)
+    assert $result.ok $result.err
+    assert ($"bound:($owner | path expand)!srcs" in $result.memo) ($result.memo | columns | to json -r)
+    $result.hash
+  }
+  let before = (do $image)
+  mkdir ($tmp | path join cue.mod) ($tmp | path join sibling)
+  'module: "example.com/root@v0", language: version: "v0.18.0"' | save ($tmp | path join cue.mod module.cue)
+  'deps: {
+    "example.com/compiler@v0": replaceWith: "./tool"
+    "example.com/sibling@v0": replaceWith: "./sibling"
+  }' | save ($tmp | path join cue.mod local-module.cue)
+  "package app" | save ($app | path join main.cue)
+  "package sibling" | save ($tmp | path join sibling lib.cue)
+  let cue_key = {||
+    let result = (run-fp $app ["-q" main.cue])
+    assert equal $result.exit 0 $result.stderr
+    $result.stdout
+  }
+  let initial = (do $cue_key)
+  let isolated = (run-fp $app ["-q" private.txt])
+  assert equal $isolated.exit 0 $isolated.stderr
+  "two" | save -f ($tmp | path join tool docs readme.md)
+  assert equal (do $key) $local
+  assert equal (do $image) $before
+  assert equal (do $cue_key) $initial
+  "package sibling\nx: 1" | save -f ($tmp | path join sibling lib.cue)
+  assert not equal (do $cue_key) $initial
+  let sibling = (do $cue_key)
+  "third compiler" | save -f ($tmp | path join tool compiler.ts)
+  assert not equal (do $key) $local
+  assert not equal (do $image) $before
+  assert not equal (do $cue_key) $sibling
+  assert equal (run-fp $app ["-q" private.txt]).stdout $isolated.stdout
+  $view | update synthetics.srcs.visibility "private" | to json | save -f $owner
+  let private = (run-fp $app ["-q" "--manifest" ".bayt/bayt.generate.json"])
+  assert not equal $private.exit 0
+  rm -rf $tmp
 }
 
 # Apps without a module of their own import through the checkout's overrides.
@@ -332,6 +388,7 @@ def write-synthetic-owner [
 		cmds: []
 		synthetics: {
 			($view): {
+				visibility: "public"
 				name: $"($name)_($view)"
 				dir: ""
 				# A view's file set is its INTERFACE: the generator emits it as
@@ -1116,7 +1173,7 @@ def test_docker_directory_symlinks_hash_the_link [] {
 
 # closure-hash-try evaluates closures in memory without rewriting
 # .task/bayt/index, while reading warm entries; closure-hash flushes dirty
-# entries across nested dependencies and external path-tool roots once.
+# entries across nested dependencies and external source view roots once.
 def test_closure_hash_try_skips_writes_and_closure_hash_flushes_once [] {
 	print "test closure-hash-try skips index writes while reading warm entries, and closure-hash flushes once..."
 	let tmp = (make-tmp)
@@ -1129,10 +1186,13 @@ def test_closure_hash_try_skips_writes_and_closure_hash_flushes_once [] {
 	"beta\n" | save -f ($app | path join "b.txt")
 	"dep\n" | save -f ($dep | path join "dep.txt")
 	"tool\n" | save -f ($tool_dir | path join "main.ts")
-	"[tools]\n\"github:x/compiler\" = \"path:../../ext/compiler\"\n" | save -f ($app | path join "mise.local.toml")
+	mkdir ($tool_dir | path join .bayt)
+	write-synthetic-owner ($tool_dir | path join .bayt bayt.compiler.json) --name compiler --view-srcs ["main.ts"]
+	"input" | save ($app | path join tool.lock)
+	bind-compiler $app "../../ext/compiler" ["tool.lock"]
 	{name: "dep", dir: "dep", srcs: {globs: ["dep.txt"], exclude: []}, outs: {globs: [], exclude: []}, state: {globs: []}, chainedDeps: [], cmds: []}
 		| to json | save -f ($dep | path join ".bayt" "bayt.dep.json")
-	{name: "app", dir: "app", srcs: {globs: ["a.txt" "b.txt" "mise.local.toml"], exclude: []}, outs: {globs: [], exclude: []}, state: {globs: []}, chainedDeps: [{dir: "dep", name: "dep"}], cmds: []}
+	{name: "app", dir: "app", srcs: {globs: ["a.txt" "b.txt" "tool.lock"], exclude: []}, outs: {globs: [], exclude: []}, state: {globs: []}, chainedDeps: [{dir: "dep", name: "dep"}], cmds: []}
 		| to json | save -f ($app | path join ".bayt" "bayt.app.json")
 	let m = ($app | path join ".bayt" "bayt.app.json")
 	let ws_idx_file = ($ws | path join ".task" "bayt" "index")
@@ -1141,7 +1201,7 @@ def test_closure_hash_try_skips_writes_and_closure_hash_flushes_once [] {
 	let cold_try = (closure-hash-try $m "" false {} "" true false)
 	assert $cold_try.ok $cold_try.err
 	assert (not ($ws_idx_file | path exists)) "closure-hash-try must not create workspace .task/bayt/index"
-	assert (not ($tool_idx_file | path exists)) "closure-hash-try must not create path-tool .task/bayt/index"
+	assert (not ($tool_idx_file | path exists)) "closure-hash-try must not create source view .task/bayt/index"
 
 	# Seed app/a.txt into the workspace index with its real (mtime, size), then
 	# replace its stored digest with a sentinel to prove closure-hash-try serves
@@ -1156,21 +1216,21 @@ def test_closure_hash_try_skips_writes_and_closure_hash_flushes_once [] {
 	assert $warm_try.ok $warm_try.err
 	assert not equal $warm_try.hash $cold_try.hash "warm sentinel entry must affect closure-hash-try"
 	assert equal (open --raw $ws_idx_file) $seeded_bytes "closure-hash-try must not rewrite an existing index"
-	assert (not ($tool_idx_file | path exists)) "closure-hash-try must still not create path-tool .task/bayt/index"
+	assert (not ($tool_idx_file | path exists)) "closure-hash-try must still not create source view .task/bayt/index"
 
 	let persisted = (closure-hash $m "" false {} "" true false)
 	assert equal $persisted.hash $warm_try.hash
 	let ws_idx = (open $ws_idx_file | from json)
 	assert ("app/b.txt" in $ws_idx) "top-level closure-hash must flush own newly hashed entries"
 	assert ("dep/dep.txt" in $ws_idx) "top-level closure-hash must flush dependency dirty entries"
-	assert ($tool_idx_file | path exists) "top-level closure-hash must flush external path-tool index"
-	assert ("main.ts" in (open $tool_idx_file | from json)) "top-level closure-hash must persist path-tool dirty entries"
+	assert ($tool_idx_file | path exists) "top-level closure-hash must flush external source view index"
+	assert ("main.ts" in (open $tool_idx_file | from json)) "top-level closure-hash must persist source view dirty entries"
 	rm -rf $tmp
 	print "  ok\n"
 }
 
 def test_closure_hash_retains_cold_file_hashes_in_memory [] {
-	print "test closure-hash-try threads newly computed file and path-tool hashes across cold closures..."
+	print "test closure-hash-try threads newly computed file and source view hashes across cold closures..."
 	let tmp = (make-tmp)
 	let app1 = ($tmp | path join "app1")
 	let app2 = ($tmp | path join "app2")
@@ -1178,12 +1238,16 @@ def test_closure_hash_retains_cold_file_hashes_in_memory [] {
 	let tool_dir = ($tool_root | path join "compiler")
 	mkdir ($app1 | path join ".bayt") ($app2 | path join ".bayt") $tool_dir
 	"tool-code\n" | save -f ($tool_dir | path join "main.ts")
-	"[tools]\n\"github:x/compiler\" = \"path:../ext/compiler\"\n" | save -f ($app1 | path join "mise.local.toml")
-	"[tools]\n\"github:x/compiler\" = \"path:../ext/compiler\"\n" | save -f ($app2 | path join "mise.local.toml")
+	mkdir ($tool_dir | path join .bayt)
+	write-synthetic-owner ($tool_dir | path join .bayt bayt.compiler.json) --name compiler --view-srcs ["main.ts"]
+	"input" | save ($app1 | path join tool.lock)
+	bind-compiler $app1 "../ext/compiler" ["tool.lock"]
+	"input" | save ($app2 | path join tool.lock)
+	bind-compiler $app2 "../ext/compiler" ["tool.lock"]
 	"two\n" | save -f ($app2 | path join "two.txt")
-	{name: "one", dir: ".", srcs: {globs: ["mise.local.toml"], exclude: []}, outs: {globs: [], exclude: []}, state: {globs: []}, chainedDeps: [], cmds: []}
+	{name: "one", dir: ".", srcs: {globs: ["tool.lock"], exclude: []}, outs: {globs: [], exclude: []}, state: {globs: []}, chainedDeps: [], cmds: []}
 		| to json | save -f ($app1 | path join ".bayt" "bayt.one.json")
-	{name: "two", dir: ".", srcs: {globs: ["mise.local.toml" "two.txt"], exclude: []}, outs: {globs: [], exclude: []}, state: {globs: []}, chainedDeps: [], cmds: []}
+	{name: "two", dir: ".", srcs: {globs: ["tool.lock" "two.txt"], exclude: []}, outs: {globs: [], exclude: []}, state: {globs: []}, chainedDeps: [], cmds: []}
 		| to json | save -f ($app2 | path join ".bayt" "bayt.two.json")
 
 	let m1 = ($app1 | path join ".bayt" "bayt.one.json")
@@ -1193,15 +1257,18 @@ def test_closure_hash_retains_cold_file_hashes_in_memory [] {
 	assert (not ($app1 | path join ".task" "bayt" "index" | path exists))
 	assert (not ($tool_dir | path join ".task" "bayt" "index" | path exists))
 	let tool_dir_exp = ($tool_dir | path expand)
-	assert (($r1.indexes | get -o ([$tool_dir_exp "main.ts"] | into cell-path)) != null) "first closure must retain path-tool file hashes in indexes"
+	assert (($r1.indexes | get -o ([$tool_dir_exp "main.ts"] | into cell-path)) != null) "first closure must retain source view file hashes in indexes"
 
 	let baseline_r2 = (closure-hash-try $m2 "" false $r1.memo "" true false {} null null $r1.indexes)
 	let poisoned_indexes = ($r1.indexes | upsert ([$tool_dir_exp "main.ts" "hash"] | into cell-path) ("f" | fill --character "f" --width 64))
-	let poisoned_r2 = (closure-hash-try $m2 "" false $r1.memo "" true false {} null null $poisoned_indexes)
+	let memoized = (closure-hash-try $m2 "" false $r1.memo "" true false {} null null $poisoned_indexes $r1.trees_by_root)
+	assert $memoized.ok $memoized.err
+	assert equal $baseline_r2.hash $memoized.hash "a bound view already in the memo needs no index lookup"
+	let poisoned_r2 = (closure-hash-try $m2 "" false {} "" true false {} null null $poisoned_indexes)
 	rm -rf $tmp
 	assert $baseline_r2.ok $baseline_r2.err
 	assert $poisoned_r2.ok $poisoned_r2.err
-	assert not equal $baseline_r2.hash $poisoned_r2.hash "second distinct closure must reuse the threaded path-tool index"
+	assert not equal $baseline_r2.hash $poisoned_r2.hash "second distinct closure must reuse the threaded source view index"
 	print "  ok\n"
 }
 

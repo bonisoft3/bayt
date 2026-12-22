@@ -12,7 +12,7 @@
 # Run with: nu cache_test.nu (from this directory).
 
 use std/assert
-use ./cache.nu [expand-globs, unsafe-rel-path?]
+use ./cache.nu [expand-globs, unsafe-rel-path?, unit-keys]
 
 const cache_nu = (path self | path dirname | path join "cache.nu")
 const fingerprint_nu = (path self | path dirname | path join "fingerprint.nu")
@@ -21,6 +21,7 @@ def main [] {
 	hide-env -i BAYT_CACHE_URL BAYT_CACHE_TOKEN BAYT_CACHE_REGISTRY BAYT_CACHE_ENABLED
 	print "Running cache.nu tests...\n"
 
+	test_unit_inputs
 	test_miss_runs_cmd_and_stores
 	test_outs_exclude_filters_store
 	test_outs_exclude_under_a_glob_prefix
@@ -2466,4 +2467,13 @@ def test_restore_preserves_conflicting_directory_and_anchored_excludes [] {
 	assert equal $dot_lit []
 	assert equal $dot_anchored [("dist" | path join "a")]
 	print "  ok\n"
+}
+
+def test_unit_inputs [] {
+	let fp = {inputs: {"test/a.ts": "a"}, hash_context: "ctx", unit_env: {}}
+	let group = {name: suite, files: ["test/a.ts"], env: [], seeded: false}
+	let key = (unit-keys $fp [$group])
+	assert equal $key (unit-keys $fp [($group | update files ["./test/"])])
+	assert error { unit-keys $fp [($group | update files [missing])] }
+	assert error { unit-keys $fp [($group | update env [UNDECLARED])] }
 }

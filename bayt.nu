@@ -109,7 +109,7 @@ def "main depot-plan" [
 	# cmd="", docker=false, view="", all_cmds=true (image scope), walk=false (trust stamps)
 	#
 	# closure-hash-try retains newly hashed file entries across workspace and
-	# path-tool roots in memory without rewriting .task/bayt/index per closure.
+	# local source roots in memory without rewriting .task/bayt/index per closure.
 	mut cur_tbr = $trees_by_root
 	mut cur_indexes = {}
 	mut memo = {}

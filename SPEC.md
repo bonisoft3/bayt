@@ -321,6 +321,27 @@ file, its contents. Directory link contents belong to a separately declared
 source dependency. The stamp needs only nushell, so it runs in containers, on
 Windows and in air-gapped CI.
 
+**Local source dependencies.** A checkout that substitutes local code for
+a pinned tool declares the dependency in the consuming project's
+`bayt.local.json`. Keep the file out of installed distributions. For example,
+a project two levels below the workspace root can use its compiler's public
+`:srcs` view.
+
+```json
+{"srcs":[{"dir":"../..","target":"compiler","inputs":["tool.local.toml","**/*.cue"]}]}
+```
+
+Resolve `dir` relative to the consumer. If any project-relative input matches
+after exclusions, Bayt walks the producer's generated source view and its
+dependencies, respecting the view's exclusions. Missing or private views
+fail fingerprinting. The view contributes a content hash without scheduling
+the producer. A directory named in the view also supplies that CUE replacement's
+sources. Unrelated replacements retain their own trees.
+
+Tool configuration files contribute their bytes like other inputs. Bayt resolves
+local tools only through declared views. Keep the pinned config and lock in the target
+inputs for installations without a checkout.
+
 **Environment inputs.** Use `env` to assign values and `srcs.env` to declare
 which variables Bayt reads from the environment when computing the key.
 
@@ -413,11 +434,8 @@ entries; the final cmd reads and stores the target-wide payload under the
 full target input closure (union of each cmd's independently filtered inputs),
 and the target wrapper invokes `bayt cache publish` before stamping so
 incremental reruns that skip an unchanged final cmd still publish under the new
-target key. The key is input-only: a toolchain change
-invalidates because `.mise.toml` and `mise.lock` reach every consumer's key
-through the workspace-root setup target's outs; a `path:` tool a mise file
-among the inputs names has no lock entry, so its tree is its version, hashed
-from its repository's root and folded in as its own hash. A failed GET warns and counts
+target key. Toolchain changes reach the key through the setup target's
+outputs and any declared local source dependencies. A failed GET warns and counts
 as a miss; an unresolvable manifest warns and bypasses the cache, running the
 command raw and storing nothing; a restore that fails partway
 clears the target's declared outs first; a failed PUT, a missing `oras` CLI

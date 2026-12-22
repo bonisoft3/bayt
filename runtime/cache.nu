@@ -33,7 +33,7 @@
 # The contract, and how this per-target cache composes with a tool's own
 # per-task cache: SPEC.md#the-cache.
 
-use ./fingerprint.nu [compute-fingerprint, test-inputs, manifest-fingerprint, manifest-root, masks-dep-input, outs-present, prep-wax, resolve-manifest, write-stamp]
+use ./fingerprint.nu [compute-fingerprint, environment-pairs, test-inputs, manifest-fingerprint, manifest-root, masks-dep-input, outs-present, prep-wax, resolve-manifest, write-stamp]
 use ./ignore.nu [to-regex]
 use ./tools.nu [run-curl, run-oras]
 
@@ -1161,6 +1161,7 @@ def target-cache-spec [manifest: string, m_raw: record]: nothing -> record {
 			ok: true,
 			key: $fp.hash,
 			hash_context: $fp.hash_context,
+			unit_env: $fp.unit_env?,
 			inputs: $fp.inputs,
 			outs: $m_raw.outs.globs,
 			outs_exclude: $m_raw.outs.exclude,
@@ -1625,23 +1626,47 @@ export def "main clear" [] {
 # An explicit workspace closure already contains the module replacements.
 # Shared files invalidate every group. A private entrypoint belongs only to
 # its declaring group, never to a helper shared between suites.
-export def "main unit-keys" [root: string, ...sources: string] {
+export def "main unit-keys" [root: string, --exclude: string = "[]", ...sources: string] {
 	let groups = ($in | from json)
 	let base = ($root | path expand)
-	let trees = ($sources | where { str ends-with "/**" } | each {|glob|
-		$base | path join ($glob | str replace -r '/\*\*$' '') | path expand
-	})
-	let fp = (compute-fingerprint $sources ["**/.task/**" "**/node_modules/**"] false $base $base [] {} {} ($trees | append $base))
+	let excludes = (["**/.task/**" "**/node_modules/**"] ++ ($exclude | from json))
+	let fp = (compute-fingerprint $sources $excludes false $base $base [] {} {} true)
 	unit-keys $fp $groups | to json -r
 }
 
-def unit-keys [fp: record, groups: list] {
-	let private = ($groups | each {|g| $g.files } | flatten)
+# Only partition files admitted by the gate, including its ignore rules.
+def unit-files [inputs: record, paths: list<string>] {
+	$paths | each {|path|
+		let slash = if $nu.os-info.name == "windows" { $path | str replace -a '\' '/' } else { $path }
+		let path = ($slash | str replace -r '^\./' '' | str trim --right --char '/')
+		if $path in $inputs { return [$path] }
+		let matches = ($inputs | columns | where {|p| $p | str starts-with $"($path)/" })
+		if ($matches | is-empty) { error make {msg: $"unit input outside sources or empty: ($path)"} }
+		$matches
+	} | flatten | uniq
+}
+
+export def unit-keys [fp: record, groups: list] {
+	let groups = ($groups | update files {|g| unit-files $fp.inputs $g.files })
+	let private = ($groups | get files | flatten | group-by { $in })
 	let shared = ($fp.inputs | transpose path digest | where {|row| $row.path not-in $private } | to json -r | hash sha256)
 	let settings = (test-inputs)
+	let names = ($groups | each {|g| $g.env? | default [] } | flatten | uniq)
+	let gate = ($fp.unit_env? | default {})
+	let available = (($gate | columns) ++ $settings.options.name)
+	let extra = ($names | where {|name| $name not-in $available })
+	if $fp.unit_env? != null and ($extra | is-not-empty) {
+		error make {msg: $"unit environment missing from test inputs: ($extra | str join ', ')"}
+	}
+	# Shared target inputs remain shared. Legacy rules retain all options.
+	let shared_env = ($gate | columns | where {|name| $name not-in $names })
 	$groups | each {|g|
 		let own = ($g.files | each {|path| [$path ($fp.inputs | get ([$path] | into cell-path))] })
-		let inputs = if $g.seeded { $settings } else { $settings.options }
+		let selected = ($g.env? | default $available)
+		let options = ($settings.options | where {|pair| $pair.name in $selected })
+		let ambient = ($gate | transpose name digest | where {|pair| $pair.name in $shared_env or $pair.name in $selected })
+		let direct = (environment-pairs ($extra | where {|name| $name in $selected }))
+		let inputs = {seed: (if $g.seeded { $settings.seed }), options: $options, ambient: $ambient, direct: $direct}
 		{$g.name: ([$shared $fp.hash_context $inputs $own] | to json -r | hash sha256)}
 	} | into record
 }
