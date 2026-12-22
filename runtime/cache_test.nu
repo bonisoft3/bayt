@@ -27,6 +27,7 @@ def main [] {
 	test_hit_restores_and_runs_cmd
 	test_hit_full_restores_without_running
 	test_full_environment_without_outputs
+	test_success_cache
 	test_full_keys_each_cmd_apart
 	test_glob_srcs_reach_the_cache
 	test_cross_dep_without_outs_refuses
@@ -312,6 +313,30 @@ def test_full_keys_each_cmd_apart [] {
 	assert (not ($again.stdout | str contains "ASSETS_RAN")) "a rerun of the same cmd hits its own entry"
 	assert ($fix.project | path join "public" "build" "manifest.json" | path exists) "and restores its outs"
 	print "  ok\n"
+}
+
+def test_success_cache [] {
+	let fix = (make-fixture)
+	open $fix.manifest | insert cache {test: true, full: true} | update outs.globs [] | to json | save -f $fix.manifest
+	let run = { run-cache $fix [sh -c "echo ran"] }
+	assert equal (do $run).stdout "ran\n"
+	let markers = (glob (cache-pat $fix.cache "tests/*/passed"))
+	assert equal ($markers | length) 1
+	assert equal (open --raw $markers.0) ($markers.0 | path dirname | path basename)
+	assert equal (glob (cache-pat $fix.cache "*/*/srcs.manifest.json")) []
+	assert equal (do $run).stdout ""
+	"damaged" | save -f $markers.0
+	assert equal (do $run).stdout "ran\n"
+	let failed = with-env {BAYT_CACHE_ENABLED: "false"} { run-cache $fix [sh -c "exit 7"] }
+	assert equal $failed.exit 7
+	assert equal (do $run).stdout "ran\n"
+	open $fix.manifest | update outs.globs [output.txt] | to json | save -f $fix.manifest
+	assert not equal (do $run).exit 0
+	assert equal (run-cache $fix [sh -c "echo report > output.txt"]).exit 0
+	rm $fix.output
+	assert equal (do $run).stdout ""
+	assert equal (open --raw $fix.output | str trim) "report"
+	rm -rf $fix.cache $fix.project
 }
 
 def test_full_environment_without_outputs [] {

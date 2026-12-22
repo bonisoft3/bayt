@@ -958,13 +958,8 @@ _expandCopy: {
 				if t.bake != _|_ {bake: t.bake}
 				if t.hmr != _|_ {hmr: t.hmr}
 
-				// cache.nu reads outs from the manifest at runtime; the
-				// `cache` block here records the per-target wrap policy
-				// (full / similar) that gen_taskfile.cue used when
-				// generating the wrapping invocation. Snapshotted for
-				// debuggability — the actual --full / --similar flags in
-				// the Taskfile are what cache.nu sees.
 				cache: {
+					if t.cache.test != _|_ {test: true}
 					full:    t.cache.full
 					similar: t.cache.similar
 					if t.cache.remote != _|_ if t.cache.remote != "readwrite" {

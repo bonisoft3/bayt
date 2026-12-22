@@ -108,6 +108,7 @@ _cap5: #project & {
 	dir:  "test/cap5"
 	targets: {
 		"integrate": cache.restoreDeps & {cmd: "builtin": do: "go test ./..."}
+		"suite":     cache.test & {cmd: "builtin": do: "go test ./..."}
 		"local":     cache.noRemote & {cmd: "builtin": do: "go test ./..."}
 	}
 }
@@ -116,11 +117,12 @@ _cap5_no_remote: _cap5.targets.local.cache.remote & "none"
 
 // Public aggregator forces evaluation of the hidden _cap* bindings.
 Tests: capabilities: {
-	cap1: _cap1
-	cap2: _cap2
-	cap3: _cap3
-	cap4: _cap4
-	cap5: _cap5
+	cap1:           _cap1
+	cap2:           _cap2
+	cap3:           _cap3
+	cap4:           _cap4
+	cap5:           _cap5
 	cap5_deps_only: _cap5_deps_only
 	cap5_no_remote: _cap5_no_remote
+	cap5_test:      _cap5.targets.suite.cache & {full: true, similar: false}
 }

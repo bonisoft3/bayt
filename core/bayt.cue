@@ -1181,6 +1181,11 @@ _cacheScopeMax: _cacheTagBudget - (_cacheTagHash + 2)
 		cache?:   bool
 	}
 
+	if cache.test != _|_ {
+		cache: {full: true, similar: false}
+		state: globs: []
+	}
+
 	// visibility — who is allowed to consume this target.
 	//   "internal" (default) — only same-project verbs may reference this
 	//     via `deps:` or `dockerfile.from:`. Generation errors if a
@@ -1291,6 +1296,7 @@ _cacheScopeMax: _cacheTagBudget - (_cacheTagHash + 2)
 	// Use bayt.cache.* capabilities to set.
 	cache: {
 		_remoteDefault: *"readwrite" | "deps-only" | "none"
+		test?:          true
 		full:           *false | bool
 		similar:        *false | bool
 		if _remoteDefault != "readwrite" {

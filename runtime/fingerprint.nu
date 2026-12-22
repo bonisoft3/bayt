@@ -1004,8 +1004,9 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
     })
     [({env: $pairs} | to json -r | hash sha256)]
   }
+  let test = ($m.name == "test" or ($m.cache?.test? | default false))
   {
-    force: (($env.BAYT_CACHE_ENABLED? == "false") and (($invocation | is-not-empty) or ($m.name == "test" and not $all_cmds)))
+    force: (($env.BAYT_CACHE_ENABLED? == "false") and (($invocation | is-not-empty) or ($test and not $all_cmds)))
     env_names: $names
     assignments: ($m.env? | default {})
     incremental: ($m.taskfile?.incremental? | default true)

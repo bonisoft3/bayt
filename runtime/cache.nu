@@ -309,6 +309,25 @@ def local-root []: nothing -> path {
 	$env.HOME | path join ".cache" "bayt"
 }
 
+# Exact test results are portable independently of the artifact store.
+def test-entry [key: string]: nothing -> path {
+	if $key !~ '^[0-9a-f]{64}$' { error make {msg: "invalid test fingerprint"} }
+	(local-root) | path join tests $key
+}
+
+export def test-passed [key: string]: nothing -> bool {
+	let marker = (test-entry $key | path join passed)
+	($marker | path exists) and ((open --raw $marker) == $key)
+}
+
+export def record-test [key: string] {
+	write-stamp (test-entry $key | path join passed) $key
+}
+
+export def forget-test [key: string] {
+	rm -rf (test-entry $key)
+}
+
 # Local entry path, sharded by first 2 hash chars.
 def local-entry [key: string]: nothing -> path {
 	(local-root) | path join ($key | str substring 0..2) | path join $key
@@ -431,8 +450,8 @@ def local-verify [entry: path]: nothing -> bool {
 # next run doesn't re-trip). Errors during the copy itself bubble up
 # to the caller's try/catch as warnings (broken cache shouldn't block
 # the build).
-def local-get [key: string, include_globs: list<string> = [], exclude_globs: list<string> = []]: nothing -> record {
-	let entry = (local-entry $key)
+def local-get [key: string, include_globs: list<string> = [], exclude_globs: list<string> = [], test: bool = false]: nothing -> record {
+	let entry = if $test { test-entry $key } else { local-entry $key }
 	if not ($entry | path exists) { return {hit: false, paths: []} }
 	if not (local-verify $entry) {
 		print -e $"BAYT_CACHE warn: corrupt entry quarantined: ($entry | path basename)"
@@ -446,7 +465,9 @@ def local-get [key: string, include_globs: list<string> = [], exclude_globs: lis
 # Store an entry locally. Atomic via tempdir + rename. Skip on already-published
 # verified entries (winner-takes-all race semantics); quarantine corrupt ones.
 def local-put [key: string, e: record] {
-	let entry = (local-entry $key)
+	let test = ($e.test? | default false)
+	if $test and ($e.outs | is-empty) { record-test $key; return }
+	let entry = if $test { test-entry $key } else { local-entry $key }
 	if ($entry | path exists) {
 		if (local-verify $entry) { return }
 		print -e $"BAYT_CACHE warn: corrupt entry quarantined before publish: ($entry | path basename)"
@@ -893,8 +914,15 @@ def backend-get-result [project: string, target: string, key: string, include_gl
 	}
 }
 
-def backend-get [project: string, target: string, key: string, include_globs: list<string> = [], exclude_globs: list<string> = []]: nothing -> bool {
-	(backend-get-result $project $target $key $include_globs $exclude_globs).hit
+def backend-get [m: record, key: string]: nothing -> bool {
+	let test = ($m.cache?.test? | default false)
+	let hit = if $test and (backend) == "local" {
+		if ($m.outs.globs | is-empty) { return (test-passed $key) }
+		(local-get $key [] [] true).hit
+	} else {
+		(backend-get-result $m.project $m.name $key).hit
+	}
+	$hit and (not $test or (outs-present $m.outs.globs))
 }
 
 def backend-has [project: string, target: string, key: string]: nothing -> bool {
@@ -918,6 +946,9 @@ def backend-has [project: string, target: string, key: string]: nothing -> bool 
 }
 
 def backend-put [project: string, target: string, key: string, e: record] {
+	if $e.test and not (outs-present $e.outs) {
+		error make {msg: $"test ($target) did not produce its declared outputs"}
+	}
 	match (backend) {
 		"bazel" => {
 			bazel-put $key $e
@@ -1175,8 +1206,10 @@ export def "main publish" [
 		print -e $"BAYT_CACHE bypass: ($spec.msg)"
 		return
 	}
-	if (backend-has $spec.project $spec.target $spec.key) { return }
+	let test = ($m_raw.cache?.test? | default false)
+	if not $test and (backend-has $spec.project $spec.target $spec.key) { return }
 	backend-put $spec.project $spec.target $spec.key {
+		test: $test,
 		outs: $spec.outs,
 		outs_exclude: $spec.outs_exclude,
 		state: $spec.state,
@@ -1203,13 +1236,19 @@ export def --wrapped "main run" [
 	assert-cross-deps-built $manifest
 	# Validate BAYT_CACHE_REMOTE up front so typos fail loudly even when bypassed.
 	remote-mode | ignore
-	if not (cache-enabled) { exit (run-cmd $cmd_args) }
-
 	if not ($manifest | path exists) {
 		print -e $"BAYT_CACHE bypass: manifest not found: ($manifest)"
 		exit (run-cmd $cmd_args)
 	}
 	let m_raw = (open --raw $manifest | from json)
+	let test = ($m_raw.cache?.test? | default false)
+	if not (cache-enabled) {
+		if $test and (backend) == "local" {
+			let spec = (target-cache-spec $manifest $m_raw)
+			if $spec.ok { forget-test $spec.key }
+		}
+		exit (run-cmd $cmd_args)
+	}
 	let rmode = (remote-mode $m_raw)
 	let remote_backend = (is-remote-backend)
 	let runnable = ($m_raw.cmds? | default [] | where { |c| ($c.do? | default null) != null })
@@ -1269,7 +1308,7 @@ export def --wrapped "main run" [
 	#   2. similar-match on weighted intersection (warm starting state)
 	#   3. cold (cmd runs from nothing)
 	let exact_hit = try {
-		backend-get $project $target $key
+		backend-get $m_raw $key
 	} catch { |e|
 		print -e $"BAYT_CACHE warn: backend GET failed for ($key): ($e.msg) — falling through"
 		false
@@ -1278,7 +1317,7 @@ export def --wrapped "main run" [
 	# Warm-start lookup is opt-in via --similar. Without the flag,
 	# behaviour collapses to "exact-match only" — the safe-but-low-
 	# benefit shape that doesn't risk surprising the user.
-	let try_similar = ($similar and not $exact_hit and ((backend) != "bazel" or ($outs | is-not-empty)))
+	let try_similar = ($similar and not $test and not $exact_hit and ((backend) != "bazel" or ($outs | is-not-empty)))
 	let warm_result = if $try_similar {
 		try { backend-similar ($meta | insert inputs $inputs) } catch { null }
 	} else { null }
@@ -1288,7 +1327,8 @@ export def --wrapped "main run" [
 		try { backend-restore-from $warm_result.entry } catch { false }
 	} else { false }
 
-	let base_mode = if $full { "full" } else { "run" }
+	let skip_exact = ($full or $test)
+	let base_mode = if $skip_exact { "full" } else { "run" }
 	let mode = if $similar { $base_mode + "+similar" } else { $base_mode }
 	let status = if $exact_hit { "HIT" } else if $warm_hit { "WARM" } else { "MISS" }
 	print -e $"BAYT_CACHE ($status) ($mode) ($key)"
@@ -1312,11 +1352,7 @@ export def --wrapped "main run" [
 		} else { null }),
 	}
 
-	# --full + exact-hit is the only case that lets us short-circuit
-	# the cmd entirely. --full + warm-hit still runs cmd because warm
-	# state is by definition "close, not exact" — the tool's
-	# incremental engine has to validate and finish the work.
-	if $exact_hit and $full {
+	if $exact_hit and $skip_exact {
 		clear-overlay-token $manifest $m_raw
 		exit 0
 	}
@@ -1338,6 +1374,7 @@ export def --wrapped "main run" [
 		# PUT failure means caching is broken for the user explicitly
 		# opted into backend.
 		backend-put $project $target $key {
+			test: $test,
 			outs: $outs,
 			outs_exclude: $outs_exclude,
 			state: $state,
@@ -1409,7 +1446,7 @@ export def "main check" [
 	let rmode = (remote-mode $m)
 	if (is-remote-backend) and ($rmode != "readwrite") { exit 0 }
 	let hit = try {
-		backend-get $m.project $m.name $key
+		backend-get $m $key
 	} catch { |e|
 		print -e $"BAYT_CACHE warn: backend GET failed for ($key): ($e.msg) — the task runs"
 		false

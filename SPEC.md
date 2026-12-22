@@ -370,6 +370,35 @@ arguments and no configured flags is the run its dependents make, its platform
 hidden in both, and sayt sends it as `{}` so both share one stamp and cache
 key.
 
+### Reusable tests
+
+Use `bayt.cache.test` when a successful test and its declared reports
+satisfy a future invocation on identical inputs. Declare every source,
+environment control and tool version the test reads.
+
+```cue
+targets: "test-parser": bayt.cache.test & {
+    taskfile: {}
+    srcs: globs: ["src/**", "tests/parser/**", "mise.lock"]
+    cmd: builtin: do: "deno test --no-config tests/parser"
+}
+```
+
+This capability sets `cache.full`, excludes similarity matching and
+requires empty `state.globs`. Declare required reports such as JUnit XML
+in `outs.globs`. Keep a test that must always refresh a service or
+produce fresh observations outside this capability.
+
+The local backend stores successful tests under `tests/<fingerprint>/`
+in the Bayt cache root. A test without outputs needs one `passed` file
+containing its fingerprint. A test with reports uses the ordinary
+verified file format in the same namespace. CI can archive just
+`tests/`. Task stamps remain local freshness checks in each checkout.
+A forced run with `BAYT_CACHE_ENABLED=false` evicts the matching local
+test result before execution and publishes nothing.
+
+### Command execution and restoration
+
 **`bayt cache run [--full] [--similar] -- <cmd>`** computes the same key and
 restores an exact hit's outs. With `--full` (`bayt.cache.full`) it skips the
 command on that hit, which suits a command whose own no-op is expensive, such

@@ -96,6 +96,7 @@ incremental: {
 //
 //   targets: "build": bayt.cache.full & bayt.cache.similar & { ... }
 cache: {
+	test:        {cache: test: true}
 	full:        {cache: full: true}
 	similar:     {cache: similar: true}
 	restoreDeps: {cache: remote: "deps-only"}
