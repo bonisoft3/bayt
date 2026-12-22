@@ -447,6 +447,15 @@ no manifest on disk. `task --force` bypasses `status:`, not `if:`; to force a
 run, delete the stamp and outs, or set `BAYT_CACHE_ENABLED=false` with no
 stamp.
 
+**`bayt cache probe <manifest>…`** answers, for each target, whether the cache
+holds an entry for the key `cache run` would look up (`BAYT_INVOCATION`
+included), and leaves the workspace untouched: no restore, no stamp. It prints one JSON row per
+manifest, `{manifest, key, hit}`, and exits 10 when every target hits, 0
+otherwise. A target `cache run` would not look up (the cache off, a remote mode
+other than `readwrite`, an env that masks a dep input, a key that does not
+compute) or a failed lookup reads as a miss. A CI planner asks it before
+starting a job whose every target would only replay the cache.
+
 **Local cache collection.** After a successful scan, `bayt generate` skips
 collection for `BAYT_CACHE_GC_INTERVAL` seconds (default 3600). Concurrent
 generators can both scan a cold cache. The size budget applies at the next

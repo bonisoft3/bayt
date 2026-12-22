@@ -37,6 +37,11 @@ def "main cache check" [--manifest: string, --stamp-file: string, --outs-only] {
 	cache main check --manifest $manifest --stamp-file $stamp_file --outs-only=$outs_only
 }
 
+def "main cache probe" [...manifests: string] {
+	use runtime/cache.nu
+	cache main probe ...$manifests
+}
+
 def "main cache gc" [--max-bytes: int = 10737418240] {
 	use runtime/cache.nu
 	cache main gc --max-bytes $max_bytes

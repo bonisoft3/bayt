@@ -34,6 +34,7 @@ def main [] {
 	test_cross_dep_ignores_internal_task_stamps
 	test_check_hit_restores_and_stamps
 	test_check_miss_runs
+	test_probe_answers_without_touching_the_workspace
 	test_check_failure_runs
 	test_check_missing_state_runs
 	test_check_invalidates_missing_dep_state
@@ -488,6 +489,48 @@ def test_check_hit_restores_and_stamps [] {
 		assert equal (run-check $fix --outs-only).exit 0
 		assert not ($stamp | path exists)
 	}
+	print "  ok\n"
+}
+
+def run-probe [fix: record, manifests: list<string>, --invocation: string = ""]: nothing -> record {
+	mut envs = { BAYT_CACHE_DIR: $fix.cache }
+	if ($invocation | is-not-empty) { $envs = ($envs | merge { BAYT_INVOCATION: $invocation }) }
+	let result = with-env $envs {
+		do { cd $fix.project; ^nu $cache_nu probe ...$manifests } | complete
+	}
+	{exit: $result.exit_code, rows: ($result.stdout | from json), stderr: $result.stderr}
+}
+
+# A planner asks whether every target would hit before it starts the job, so
+# the answer must match the key `run` stores (an invocation included) and leave
+# the workspace as it found it: no outs restored, no stamp written.
+def test_probe_answers_without_touching_the_workspace [] {
+	print "test probe answers without touching the workspace..."
+	let fix = (make-fixture)
+	let cold = (run-probe $fix [$fix.manifest])
+	assert equal $cold.exit 0 $"a miss should answer 0: ($cold.stderr)"
+	assert equal ($cold.rows | get hit) [false]
+
+	run-cache $fix [sh -c "echo from-cache > output.txt"] --full
+	rm $fix.output
+	let hot = (run-probe $fix [$fix.manifest])
+	assert equal $hot.exit 10 $"a hit should answer 10: ($hot.stderr)"
+	assert equal ($hot.rows | get hit) [true]
+	assert not ($fix.output | path exists) "a probe should restore nothing"
+	assert not ($fix.project | path join ".task" "bayt" "test.hash" | path exists) "a probe should write no stamp"
+
+	let other = ({manifest: $fix.manifest, value: {args: ["host"], platform: ""}} | to json --raw)
+	assert equal (run-probe $fix [$fix.manifest] --invocation $other).exit 0 "another invocation is another key"
+
+	let second = ($fix.project | path join "other.json")
+	open $fix.manifest | update name "other" | update srcs.globs ["other.txt"] | to json | save -f $second
+	"x\n" | save -f ($fix.project | path join "other.txt")
+	let mixed = (run-probe $fix [$fix.manifest $second])
+	assert equal $mixed.exit 0 "one miss among several manifests should answer 0"
+	assert equal ($mixed.rows | get hit) [true false]
+
+	"changed\n" | save -f $fix.input
+	assert equal (run-probe $fix [$fix.manifest]).exit 0 "a changed source should miss"
 	print "  ok\n"
 }
 
