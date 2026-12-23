@@ -1244,9 +1244,15 @@ export def --wrapped "main run" [
 	let m_raw = (open --raw $manifest | from json)
 	let test = ($m_raw.cache?.test? | default false)
 	if not (cache-enabled) {
-		if $test and (backend) == "local" {
-			let spec = (target-cache-spec $manifest $m_raw)
-			if $spec.ok { forget-test $spec.key }
+		let spec = if ($env.BAYT_UNIT_GROUPS? | is-not-empty) or ($test and (backend) == "local") {
+			target-cache-spec $manifest $m_raw
+		} else { null }
+		if $spec != null and $spec.ok {
+			if $test and (backend) == "local" { forget-test $spec.key }
+			if $spec.target == "test" and ($env.BAYT_UNIT_GROUPS? | is-not-empty) and ($spec.outs | is-empty) and ($m_raw.state?.globs? | is-empty) {
+				let keys = (unit-keys $spec ($env.BAYT_UNIT_GROUPS | from json))
+				exit (with-env {BAYT_UNIT_KEYS: ($keys | to json -r)} { run-cmd $cmd_args })
+			}
 		}
 		exit (run-cmd $cmd_args)
 	}
@@ -1625,13 +1631,33 @@ export def "main clear" [] {
 
 # An explicit workspace closure already contains the module replacements.
 # Shared files invalidate every group. A private entrypoint belongs only to
-# its declaring group, never to a helper shared between suites.
+# its declaring group, never to a helper shared between suites. Groups with
+# explicit `sources` compute a scoped fingerprint instead of inheriting `shared`.
 export def "main unit-keys" [root: string, --exclude: string = "[]", ...sources: string] {
 	let groups = ($in | from json)
 	let base = ($root | path expand)
 	let excludes = (["**/.task/**" "**/node_modules/**"] ++ ($exclude | from json))
-	let fp = (compute-fingerprint $sources $excludes false $base $base [] {} {} true)
-	unit-keys $fp $groups | to json -r
+	let default_groups = ($groups | where {|g| ($g.sources? | is-empty) })
+	let scoped_groups = ($groups | where {|g| ($g.sources? | is-not-empty) })
+	let default_keys = if ($default_groups | is-empty) { {} } else {
+		let fp = (compute-fingerprint $sources $excludes false $base $base [] {} {} true)
+		unit-keys $fp $default_groups
+	}
+	let scoped_keys = if ($scoped_groups | is-empty) { {} } else {
+		mut fp_cache = {}
+		mut out = {}
+		for g in $scoped_groups {
+			let g_sources = ($g.sources | append ($g.files? | default []) | uniq | sort)
+			let cache_key = ($g_sources | to json -r)
+			if $cache_key not-in $fp_cache {
+				let g_fp = (compute-fingerprint $g_sources $excludes false $base $base [] {} {} true)
+				$fp_cache = ($fp_cache | upsert $cache_key $g_fp)
+			}
+			$out = ($out | merge (unit-keys ($fp_cache | get $cache_key) [$g]))
+		}
+		$out
+	}
+	$default_keys | merge $scoped_keys | to json -r
 }
 
 # Only partition files admitted by the gate, including its ignore rules.
