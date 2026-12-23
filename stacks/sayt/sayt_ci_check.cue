@@ -22,21 +22,28 @@ _c3_check_do:      (ci & {name: "c3", project: "p", dir: "d", deps: [":check-win
 _c3_check_closure: strings.Contains(_c3_check_do, "f=.bayt/compose.check-window.closure.yaml") & true
 _c3_check_named:   strings.Contains(_c3_check_do, "p=\"${BKID_PROJECT}_window\"") & true
 
-// --- C2: dev mode must NOT get --no-build — only `bayt` is a named bake
-// target, so compose builds the deps at up time.
+// --- C2: ci loads the runtime closure via bake and runs `up --no-build` so
+// compose never triggers a second local build pass.
 _c2_both_do: (ci & {name: "c2", project: "p", dir: "d", deps: [":integrate:srcs"]}).cmd.builtin.do
-_c2_builds:  strings.Contains(_c2_both_do, "--no-build") & false
+_c2_no_bld:  strings.Contains(_c2_both_do, "up bayt --no-build ") & true
+_c2_not_bld: strings.Contains(_c2_both_do, "up bayt --build") & false
 
-// --- C4: the in-layer bake targets `bayt`, and `up --build` builds what it
-// starts, so it never runs a stale image a dependency left as cache. A
-// closure that unions every target holds services `up bayt` never starts (a
-// RUN-only test), so baking the whole closure is wrong too. No bake HCL and
-// no `[ -f … ]` fallback choosing between targets: depot-build names federated
-// services, which exist only in a user-root flatten, and bake.hcl's
-// `target "release"` binds `tags = [IMAGE]`, stripping every matrix member's
-// compose-supplied tag.
-_c4_both_do:   (ci & {name: "c4", project: "p", dir: "d", deps: [":integrate:srcs"]}).cmd.builtin.do
-_c4_alias:     strings.Contains(_c4_both_do, "--print bayt | $bake") & true
-_c4_cacheonly: strings.Contains(_c4_both_do, "--set \"*.output=type=cacheonly\"") & true
-_c4_fresh:     strings.Contains(_c4_both_do, "up bayt --build ") & true
-_c4_no_hcl:    strings.Contains(_c4_both_do, ".hcl") & false
+// --- C4: the in-layer bake computes `bayt`'s transitive runtime services
+// (depends_on, volumes_from, network_mode: service:*), marks only them
+// `type=docker` via `buildx bake --load --print`, and passes that plan to
+// `$bake -f -` without a second `--load` (depot appends a second output and
+// fails with "multiple outputs currently unsupported"). Context-only stages stay
+// cacheonly; unrelated union-closure targets are omitted. No bake HCL and no
+// `[ -f … ]` fallback: depot-build names federated services (absent in a
+// closure flatten), and bake.hcl's `target "release"` binds `tags = [IMAGE]`.
+_c4_both_do:    (ci & {name: "c4", project: "p", dir: "d", deps: [":integrate:srcs"]}).cmd.builtin.do
+_c4_strict:     strings.Contains(_c4_both_do, "set -e") & true
+_c4_print_load: strings.Contains(_c4_both_do, "docker buildx bake --allow=fs.read=/monorepo -f - --load \"$@\" --print $t < \"$tmp/compose.yaml\" > \"$tmp/plan.json\"") & true
+_c4_img_tag:    strings.Contains(_c4_both_do, "--set \"$s.tags=$tag\"") & true
+_c4_bake_plan:  strings.Contains(_c4_both_do, "$bake -f - ") & true
+_c4_no_dup_ld:  strings.Contains(_c4_both_do, "$bake -f - --load") & false
+_c4_no_co:      strings.Contains(_c4_both_do, "--set \"*.output=type=cacheonly\"") & false
+_c4_deps:       strings.Contains(_c4_both_do, "subsec == \"depends_on\"") & true
+_c4_volumes:    strings.Contains(_c4_both_do, "subsec == \"volumes_from\"") & true
+_c4_netmode:    strings.Contains(_c4_both_do, "subsec == \"network_mode\"") & true
+_c4_no_hcl:     strings.Contains(_c4_both_do, ".hcl") & false

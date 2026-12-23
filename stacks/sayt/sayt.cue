@@ -260,14 +260,11 @@ lint: {
 // stamp hashes.
 //
 // Two-step shape:
-//   1. `bake bayt` builds the stack. Only `bayt` is named, so bake drops
-//      the outputs of its `target:`-context deps and compose builds them
-//      at up time (hence no --no-build in step 2; C4 covers why the
-//      depot-build group is not usable here). Explicit bake (not `compose
-//      up --build`) keeps `x-bake.cache-from` registry refs honored —
-//      COMPOSE_BAKE=true strips them.
-//   2. `compose up integrate` (no --build) runs the loaded integrate
-//      against its loaded depends_on chain.
+//   1. Flatten the closure, walk `bayt`'s transitive runtime deps
+//      (`depends_on`, `volumes_from`, `network_mode: service:<name>`), and
+//      bake+load only those buildable services (`--load`, so context-only
+//      stages stay cacheonly). `depot bake` runs when DEPOT_TOKEN is set.
+//   2. `compose up bayt --no-build` runs the loaded stack.
 ci: {
 	inject
 	project:  string
@@ -321,22 +318,20 @@ ci: {
 		// Per-file -exec (not {} +): busybox sed -i doesn't reset line numbers across files.
 		// A build/run split never runs here: its build phase is a host `depot
 		// bake` and its run phase a host `compose up` (sayt/depot).
-		// The body bakes inline: `depot bake` when $DEPOT_TOKEN is set, else
-		// `docker buildx bake`, fed the `buildx bake --print integrate` JSON
-		// (depot bake needs compose's service:X rewritten to target:X, which
-		// --print does). The compose entry point is the integrate closure
-		// file, NOT the user root: the closure is the exact fragment set the
-		// layer carries (federation and hand roots need not exist in-layer),
-		// and its inline `bayt` alias (reserved; see gen_compose's closure
-		// emitter) is ungated at scale 1. Every compose invocation passes
-		// `--profile '*'` to materialize the fully-evaluated config (all
-		// profiles) — the canonical flatten call. The bake builds `bayt` and,
-		// as its contexts, the stack; `up --build` then builds what it starts
-		// from that cache and loads it. Without it, `up` starts whatever image
-		// the daemon holds under a service's tag, a stale one included.
+		// The compose entry point is the closure file, NOT the user root: the
+		// closure is the exact fragment set the layer carries (federation and
+		// hand roots need not exist in-layer), and its inline `bayt` alias
+		// (gen_compose's closure emitter) is ungated at scale 1. Every compose
+		// invocation passes `--profile '*'` to materialize all profiles.
+		// `docker buildx bake --load --print` rewrites `service:X` contexts to
+		// `target:X` and marks only the runtime services `type=docker`, leaving
+		// context-only stages cacheonly under both `depot bake` and `buildx
+		// bake`; `up --no-build` then avoids a second local build pass that
+		// would bypass Depot and export build-only contexts into dockerd.
 		// The inner stack is torn down before (a crashed run's leftovers) and
 		// after the up, whatever its verdict, under its own project name.
 		let _do = #"""
+			set -e
 			if [ -n "$BUILDKIT_SYNTAX" ]; then
 			  # depot frontend-pin workaround (full rationale in stacks/sayt/sayt.cue)
 			  find /monorepo -path '*/.bayt/Dockerfile.*' -type f -exec sed -i "1i # syntax=$BUILDKIT_SYNTAX" {} \;
@@ -345,10 +340,69 @@ ci: {
 			p="${BKID_PROJECT}_\#(_check)"
 			f=.bayt/compose.\#(_closure).closure.yaml
 			[ -n "$DEPOT_TOKEN" ] && bake="depot bake --project $DEPOT_PROJECT_ID" || bake="docker buildx bake"
-			docker compose -p "$p" --profile '*' -f "$f" config | docker buildx bake --allow=fs.read=/monorepo -f - --print bayt | $bake -f - --set "*.output=type=cacheonly" ${SAYT_NO_CACHE:+--no-cache --set "*.cache-from=" --set "*.cache-to="} ${SAYT_NO_CACHE_FROM:+--set "*.cache-from="} ${SAYT_NO_CACHE_TO:+--set "*.cache-to="} bayt
+			tmp=$(mktemp -d)
+			trap 'rm -rf "$tmp"' EXIT
+			docker compose -p "$p" --profile '*' -f "$f" config > "$tmp/compose.yaml"
+			rt=$(awk '
+			  /^ *(#|$)/ { next }
+			  /^[^ ]/ {
+			    sec = $1; sub(/:$/, "", sec); svc = ""; subsec = ""
+			    if (sec == "name" && NF >= 2) { proj = $2; gsub(/^["\047]|["\047]$/, "", proj) }
+			    next
+			  }
+			  sec == "services" && /^  [^ ]/ { svc = $1; sub(/:$/, "", svc); gsub(/^["\047]|["\047]$/, "", svc); subsec = ""; next }
+			  sec == "services" && svc != "" && /^    [^ ]/ {
+			    subsec = $1; sub(/:$/, "", subsec)
+			    if (subsec == "build") b[svc] = 1
+			    if (subsec == "image" && NF >= 2) {
+			      v = $2; gsub(/^["\047]|["\047]$/, "", v)
+			      if (v != "") img[svc] = 1
+			    }
+			    if (subsec == "network_mode" && NF >= 2) {
+			      nm = $2; gsub(/^["\047]|["\047]$/, "", nm)
+			      if (sub(/^service:/, "", nm)) d[svc] = d[svc] " " nm
+			    }
+			    next
+			  }
+			  sec == "services" && svc != "" && subsec == "depends_on" && /^      [^ ]/ {
+			    dep = ($1 == "-" ? $2 : $1); sub(/:$/, "", dep); gsub(/^["\047]|["\047]$/, "", dep)
+			    if (dep != "") d[svc] = d[svc] " " dep
+			    next
+			  }
+			  sec == "services" && svc != "" && subsec == "volumes_from" && /^      - / {
+			    dep = $2; gsub(/^["\047]|["\047]$/, "", dep)
+			    if (dep != "" && dep !~ /^container:/) { sub(/:.*$/, "", dep); d[svc] = d[svc] " " dep }
+			    next
+			  }
+			  END {
+			    q[1] = "bayt"; seen["bayt"] = 1; h = 1; n = 1
+			    while (h <= n) {
+			      c = q[h++]
+			      if (b[c]) {
+			        if (!img[c] && proj == "") { print "bkid: compose config missing name for imageless service " c > "/dev/stderr"; exit 1 }
+			        print (img[c] ? c : c " " proj "-" c)
+			      }
+			      m = split(d[c], a, " ")
+			      for (i = 1; i <= m; i++) if (a[i] != "" && !seen[a[i]]) { seen[a[i]] = 1; q[++n] = a[i] }
+			    }
+			  }
+			' "$tmp/compose.yaml")
+			t=""
+			set --
+			while read -r s tag; do
+			  [ -n "$s" ] || continue
+			  t="$t $s"
+			  [ -n "$tag" ] && set -- "$@" --set "$s.tags=$tag"
+			done <<EOF
+			$rt
+			EOF
+			if [ -n "$t" ]; then
+			  docker buildx bake --allow=fs.read=/monorepo -f - --load "$@" --print $t < "$tmp/compose.yaml" > "$tmp/plan.json"
+			  $bake -f - ${SAYT_NO_CACHE:+--no-cache --set "*.cache-from=" --set "*.cache-to="} ${SAYT_NO_CACHE_FROM:+--set "*.cache-from="} ${SAYT_NO_CACHE_TO:+--set "*.cache-to="} $t < "$tmp/plan.json"
+			fi
 			docker compose -p "$p" --profile '*' -f "$f" down -v --timeout 0 --remove-orphans
 			s=0
-			docker compose -p "$p" --profile '*' -f "$f" up bayt --build --abort-on-container-failure --exit-code-from bayt --remove-orphans --attach-dependencies || s=$?
+			docker compose -p "$p" --profile '*' -f "$f" up bayt --no-build --abort-on-container-failure --exit-code-from bayt --remove-orphans --attach-dependencies || s=$?
 			docker compose -p "$p" --profile '*' -f "$f" down -v --timeout 0 --remove-orphans
 			exit "$s"
 			"""#
