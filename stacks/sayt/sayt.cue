@@ -74,6 +74,8 @@ import (
 	Uv "github.com/bonisoft3/bayt/stacks/uv"
 )
 
+tools: taskTools: sayt: "sayt/sayt.nu"
+
 // setup — toolchain install. Runs once when .mise.lock changes.
 // `dockerfile: {}` so setup gets its own Dockerfile stage when srcs
 // are declared — downstream targets inherit setup's installed
@@ -425,7 +427,7 @@ ci: {
 // (root build.gradle.kts / settings.gradle.kts / gradle.properties /
 // gradle/libs.versions.toml) belong to a separate workspace-root
 // project that consumers wire in via `setup.deps:`.
-gradle: bayt.#project & {
+gradle: bayt.#project & tools & {
 	activate: *"mise x --" | string
 
 	// Each target value is wrapped `*(...) | null` so a consuming
@@ -532,7 +534,7 @@ gradle: bayt.#project & {
 	let _overlay = cacheOverlay
 	bakeBuildCache: *false | bool
 	cacheOverlay:   *false | bool
-	out: bayt.#project & {
+	out: bayt.#project & tools & {
 		if _bake && _overlay {
 			_conflict: error("sayt.#go: bakeBuildCache and cacheOverlay are mutually exclusive")
 		}
@@ -587,7 +589,7 @@ go: (#go).out
 	srcDir:         *"src" | string
 	unitDir:        *"tests/unit" | string
 	integrationDir: *"tests/integration" | string
-	out: bayt.#project & {
+	out: bayt.#project & tools & {
 		activate: *"mise x --" | string
 		targets: {
 			"setup": *(Mise.install & {
@@ -637,7 +639,7 @@ uv: (#uv).out
 #cargo: {
 	srcDir:         *"src" | string
 	integrationDir: *"tests" | string
-	out: bayt.#project & {
+	out: bayt.#project & tools & {
 		activate: *"mise x --" | string
 		targets: {
 			"setup": *(Mise.install & {
@@ -677,7 +679,7 @@ cargo: (#cargo).out
 // workspace-root files (pnpm-lock.yaml, etc.) belong to a separate
 // workspace-root project (see `sayt.pnpmWorkspace`) that consumers
 // wire in via `setup.deps: ["workspaceroot:setup"]`.
-pnpm: bayt.#project & {
+pnpm: bayt.#project & tools & {
 	activate: *"mise x --" | string
 
 	// Each target is `*(...) | null` so consumers can opt out via
@@ -775,7 +777,7 @@ pnpm: bayt.#project & {
 // null`). Outs are a default on the whole struct (`*{…} | _`): a leaf's
 // `outs.globs` replaces it, its `outs.exclude` adds to it. A default on
 // `globs` itself would collide with the schema's `*[]`.
-npm: bayt.#project & {
+npm: bayt.#project & tools & {
 	activate: *"mise x --" | string
 
 	targets: {
@@ -840,7 +842,7 @@ _npmSrcs: {
 // root package.json, root .mise.toml) plus a few cross-stack
 // workspace files (gradle's libs.versions.toml, devserver's
 // docker-bridge.sh) that consumers depend on.
-pnpmWorkspace: bayt.#project & {
+pnpmWorkspace: bayt.#project & tools & {
 	// No activate prefix — wrapping wsroot's cmds in `mise x --`
 	// would resolve the ambient toolchain and blow up PATH for no
 	// benefit (and on macOS with a large PATH, execvP fails with

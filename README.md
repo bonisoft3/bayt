@@ -43,13 +43,16 @@ bayt generate --recursive
 
 In a workspace with many projects, `bayt generate --all` regenerates every project in dependency order with maximum parallelism — much faster than per-project invocations. The CLI also exposes the supporting tools: `bayt fingerprint`, `bayt cache gc|status|clear` for the content-addressed cache, and `bayt where root|runtime` to print bayt's own install location.
 
-**Sayt pairing (optional).** If the project uses sayt, its built-in `auto-bayt` generate rule already makes `sayt generate` re-emit bayt's outputs alongside the rest of the pipeline; to opt out:
+**Sayt pairing (optional).** To regenerate Bayt outputs with `sayt generate`, pin Bayt in mise and register its Sayt stack.
 
 ```yaml
 say:
   generate:
     rulemap:
-      auto-bayt: null
+      auto-bayt:
+        cmds:
+          - use: "mise:github:bonisoft3/bayt//stacks/sayt/auto-bayt.nu"
+            do: auto-bayt
 ```
 
 ## Getting started

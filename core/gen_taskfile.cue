@@ -40,7 +40,7 @@ import (
 		for d in t.sameProjectDeps {(strings.TrimSuffix(d, "_outs")): true}
 	}
 
-	// bayt/sayt invocation tokens. Consumer mode (runtime == ""): bare
+	// Runtime invocation tokens. Consumer mode (runtime == ""): bare
 	// names resolved via PATH (`mise install github:bonisoft3/bayt`).
 	// Monorepo mode (`bayt generate --runtime plugins/bayt`): depth-
 	// aware in-tree paths — the POSIX launcher on the else arm, the
@@ -54,11 +54,6 @@ import (
 		// An installed bayt, reached through the project's own toolchain:
 		// a shim is no promise (mise makes none for a `path:` version).
 		"mise x -- bayt",
-	][0]
-	// sayt lives beside bayt (`<parent>/sayt`); its entry is nu source.
-	_saytPath: [
-		if _runtime != "" {"nu \(_prefix)\(path.Dir(_runtime))/sayt/sayt.nu"},
-		"sayt",
 	][0]
 
 	// Helper: fingerprint.nu invocation. Manifest carries srcs/excludes/
@@ -138,16 +133,17 @@ import (
 
 	// No {{.CLI_ARGS}} forwarding: the variable is run-global in
 	// go-task, so it would leak the caller's args into every dep task.
-	// Gate cmds are closed; interactive args go through `sayt <verb>`.
+	// Gate cmds are closed; interactive args belong to the caller.
 	_taskCmdLine: {
 		do:    string
 		shell: string
 		bw:    string
-		// bayt/sayt-prefixed dos take the runtime-aware token (prefix
-		// form only — a mid-string `sayt` never rewrites).
 		let _do = [
 			if strings.HasPrefix(do, "bayt ") {_baytPath + strings.TrimPrefix(do, "bayt")},
-			if strings.HasPrefix(do, "sayt ") {_saytPath + strings.TrimPrefix(do, "sayt")},
+			if _runtime != "" for name, entry in _project.taskTools
+			if strings.HasPrefix(do, name+" ") {
+				"nu \(_prefix)\(path.Dir(_runtime))/\(entry)" + strings.TrimPrefix(do, name)
+			},
 			do,
 		][0]
 		let _quoted = (#shellQuote & {in: _do}).out

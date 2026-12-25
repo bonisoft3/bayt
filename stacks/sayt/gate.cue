@@ -1,5 +1,24 @@
 package sayt
 
+#Modules: {
+	let stack = "mise:github:bonisoft3/bayt//stacks/sayt"
+	task:     "\(stack)/bayt-task.nu"
+	generate: "\(stack)/auto-bayt.nu"
+	saytDir:  "(^mise where github:bonisoft3/sayt | str trim)"
+	libs:     "([\(saytDir) (^mise where github:bonisoft3/bayt | str trim | path join stacks sayt)] | str join (char record_sep))"
+}
+
+#Unit: {
+	files?:   [...string]
+	target?:  string
+	srcs?:    [...string]
+	exclude?: [...string]
+	deps?:    bool
+	outputs?: [...string]
+	seeded?:  bool
+	env?:     [...string]
+}
+
 gate: {
 	targets: {[string]: _}
 	let _targets = targets
@@ -13,7 +32,7 @@ gate: {
 			(verb): rulemap: {
 				if verb == "lint" || verb == "generate" {"auto-cue": null}
 				if verb == "generate" {"auto-bayt": null, "auto-gomplate": null}
-				builtin: {stop: true, cmds: [{use: "./bayt-task.nu", do: command}]}
+				builtin: {stop: true, cmds: [{use: #Modules.task, do: command}]}
 			}
 		}
 	}

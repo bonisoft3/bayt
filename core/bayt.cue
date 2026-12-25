@@ -1364,6 +1364,9 @@ _reservedNamePattern: "^bayt$|_(srcs|outs|bayt)$"
 	// it from here; targets don't carry it unless they need to override.
 	activate: *"mise x --" | string
 
+	// Nu entry points relative to the runtime's parent in a source checkout.
+	taskTools: [string]: string
+
 	// Project-level bake config. Same #bake schema as #target.bake;
 	// the cache.from/to lists (whether typed directly or derived from
 	// the type+scope[+ref] sugar) propagate down to every target keyed

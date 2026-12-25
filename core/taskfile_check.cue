@@ -345,18 +345,18 @@ _t11b_tf: files: lib: tasks: default: if:       =~"--stamp-file \\.task/bayt/lib
 
 // Public aggregator forces evaluation of the hidden _t* bindings.
 Tests: taskfile: {
-	t1:  _t1_tf
+	t1:   _t1_tf
 	t11b: _t11b_tf
-	t2:  _t2_tf
-	t3:  _t3_tf
-	t4:  _t4_tf
-	t5:  _t5_tf
-	t6:  _t6_tf
-	t7:  _t7_tf
-	t8:  _t8_tf
-	t9:  _t9_tf
-	t10: _t10_tf
-	t11: _t11_tf
+	t2:   _t2_tf
+	t3:   _t3_tf
+	t4:   _t4_tf
+	t5:   _t5_tf
+	t6:   _t6_tf
+	t7:   _t7_tf
+	t8:   _t8_tf
+	t9:   _t9_tf
+	t10:  _t10_tf
+	t11:  _t11_tf
 }
 
 // --- T12: a dep that states a discriminator is keyed by it, so a local
@@ -384,3 +384,19 @@ _t12_tf: (#taskfileGen & {project: _t12, depManifests: {
 _t12_tf: bayt_root: includes: libx: taskfile:        "./Taskfile.libx.yaml"
 _t12_tf: bayt_root: includes: "libx-k4wz": taskfile: "../../../libs/x/Taskfile.yml"
 _t12_tf: bayt_root: tasks: cross_libx_build: deps:   ["libx-k4wz:bayt:build"]
+
+_toolTask: #taskfileGen & {
+	runtime:      "plugins/bayt"
+	depManifests: {}
+	project: {
+		name: "tools"
+		dir:  "tools"
+		taskTools: helper: "helper/main.nu"
+		targets: {
+			"build": {taskfile: {}, cmd: builtin: do: "helper compile"}
+			"test":  {taskfile: {}, cmd: builtin: do: "echo helper compile"}
+		}
+	}
+}
+_toolTask: files: build: tasks: default: cmds: ["{{.BAYTW}} nu ../plugins/helper/main.nu compile", ...]
+_toolTask: files: test: tasks: default: cmds:  ["{{.BAYTW}} echo helper compile", ...]

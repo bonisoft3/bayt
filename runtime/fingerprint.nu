@@ -291,6 +291,7 @@ def compute-fingerprint-pure [
   src_groups: list<record> = [] # optional per-command {paths, excludes} groups unioned independently
   memo: record = {}
   trees_by_root: record = {}
+  unit_context: list<string> = []
 ]: nothing -> record {
   let root_exp = ($root | path expand)
   let proj_exp = ($project | path expand)
@@ -377,9 +378,13 @@ def compute-fingerprint-pure [
     let inputs = ($unique | each { |it| {$it.path: $it.hash} } | into record)
     let file_list = ($unique | get hash | str join "\n")
     let dep_list = ($dep_hashes | sort | str join "\n")
-    let context = $"(platform-key)\n($dep_list)"
+    let platform = (platform-key)
+    let context = $"($platform)\n($dep_list)"
     let hash = ($"($context)\n($file_list)" | hash sha256)
-    return {hash: $hash, hash_context: ($context | hash sha256), inputs: $inputs, updates: $updates, indexes: $cur_indexes, dirty: $cur_dirty, memo: $local.memo, trees_by_root: $local.trees_by_root}
+    # A compiled rule consumes the materialized files, while the gate still
+    # tracks producer hashes. Keep tool bindings and invocation on both.
+    let unit_hash = ([$platform ($unit_context ++ $tool_hashes | sort)] | to json -r | hash sha256)
+    return {hash: $hash, unit_context: $unit_hash, hash_context: ($context | hash sha256), inputs: $inputs, updates: $updates, indexes: $cur_indexes, dirty: $cur_dirty, memo: $local.memo, trees_by_root: $local.trees_by_root}
   }
 
   let xtool = (xattr-tool)
@@ -763,7 +768,7 @@ export def manifest-fingerprint [r: record, docker: bool = false, all_cmds: bool
   # keys after the shared sources and dependency hashes have been computed.
   let unit = ($r.unit_test? == true) and not $docker and not $all_cmds
   let invocation = if $unit { $r.unit_invocation? | default $r.invocation } else { $r.invocation? | default [] }
-  let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ $invocation) {} $root_trees false $ctx.indexes $ctx.dirty ($r.src_groups? | default []) $dr.memo $dr.trees_by_root)
+  let own = (compute-fingerprint-pure $r.paths $r.excludes $docker $root_exp $r.project ($dr.hashes ++ $ctx.hashes ++ $invocation) {} $root_trees false $ctx.indexes $ctx.dirty ($r.src_groups? | default []) $dr.memo $dr.trees_by_root ($ctx.hashes ++ $invocation))
   flush-indexes $own.dirty
   if $unit {
     let pairs = (environment-pairs ($r.env_names? | default []) ($r.assignments? | default {}))

@@ -1,0 +1,43 @@
+use ../../runtime/cache.nu [test-passed record-test forget-test]
+use ../../runtime/fingerprint.nu write-stamp
+
+export def rule-keys [roots: record, rules: list, verb: string, platform: string, args: list, config: record] {
+	$rules | where {|r| $r.name in $roots } | each {|r|
+		let key = ([($roots | get $r.name) $verb $platform $args $config.args? $r] | to json -r | hash sha256)
+		{$r.name: $key}
+	} | into record
+}
+
+export def cached [keys: record, verb: string, rule: record, run: closure] {
+	# A delegated suite has one verdict, owned by its target.
+	if $rule.unit?.target? != null { return (do $run $rule) }
+	let key = ($keys | get -o ([$rule.name] | into cell-path))
+	let dir = if $verb == "integrate" { "integrate-units" } else { "units" }
+	let stamp = ($env.PWD | path join .task bayt $dir ($rule.name | hash sha256))
+	# A shared verdict carries no report bytes. Only the matching local
+	# stamp associates the current reports with this execution.
+	let reports = ($rule.unit?.outputs? | default [])
+	let shared = ($reports | is-empty) and ($env.BAYT_CACHE_DIR? | is-not-empty)
+	let enabled = $env.BAYT_CACHE_ENABLED? != "false"
+	if not $enabled {
+		rm -f $stamp
+		if $shared and $key != null { forget-test $key }
+	}
+	let local = ($stamp | path exists) and ((open --raw $stamp) == $key)
+	let present = {|| $reports | all {|file| $file | path exists } }
+	if $enabled and $key != null and ($local or ($shared and (test-passed $key))) and (do $present) {
+		if not $local { write-stamp $stamp $key }
+		print -e $"BAYT_CACHE HIT ($verb)/($rule.name)"
+		return 0
+	}
+	if ($reports | is-not-empty) { rm -f $stamp }
+	let code = (do $run $rule)
+	if $code == 0 {
+		if not (do $present) { error make {msg: $"($rule.name) did not produce ($reports | str join ', ')"} }
+		if $enabled and $key != null {
+			write-stamp $stamp $key
+			if $shared { record-test $key }
+		}
+	}
+	$code
+}

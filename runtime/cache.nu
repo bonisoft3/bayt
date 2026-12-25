@@ -1165,6 +1165,7 @@ def target-cache-spec [manifest: string, m_raw: record]: nothing -> record {
 			ok: true,
 			key: $fp.hash,
 			hash_context: $fp.hash_context,
+			unit_context: $fp.unit_context?,
 			unit_env: $fp.unit_env?,
 			inputs: $fp.inputs,
 			outs: $m_raw.outs.globs,
@@ -1636,13 +1637,13 @@ export def "main clear" [] {
 # An explicit workspace closure already contains the module replacements.
 # Shared files invalidate every group. A private entrypoint belongs only to
 # its declaring group, never to a helper shared between suites. Groups with
-# explicit `sources` compute a scoped fingerprint instead of inheriting `shared`.
+# explicit `srcs` compute a scoped fingerprint instead of inheriting `shared`.
 export def "main unit-keys" [root: string, --exclude: string = "[]", ...sources: string] {
 	let groups = ($in | from json)
 	let base = ($root | path expand)
 	let excludes = (["**/.task/**" "**/node_modules/**"] ++ ($exclude | from json))
-	let default_groups = ($groups | where {|g| ($g.sources? | is-empty) })
-	let scoped_groups = ($groups | where {|g| ($g.sources? | is-not-empty) })
+	let default_groups = ($groups | where {|g| ($g.srcs? | is-empty) })
+	let scoped_groups = ($groups | where {|g| ($g.srcs? | is-not-empty) })
 	let default_keys = if ($default_groups | is-empty) { {} } else {
 		let fp = (compute-fingerprint $sources $excludes false $base $base [] {} {} true)
 		unit-keys $fp $default_groups
@@ -1651,13 +1652,14 @@ export def "main unit-keys" [root: string, --exclude: string = "[]", ...sources:
 		mut fp_cache = {}
 		mut out = {}
 		for g in $scoped_groups {
-			let g_sources = ($g.sources | append ($g.files? | default []) | uniq | sort)
+			if ($g.exclude? | is-not-empty) { error make {msg: $"($g.name): choose unit.srcs or unit.exclude"} }
+			let g_sources = ($g.srcs | append ($g.files? | default []) | uniq | sort)
 			let cache_key = ($g_sources | to json -r)
 			if $cache_key not-in $fp_cache {
 				let g_fp = (compute-fingerprint $g_sources $excludes false $base $base [] {} {} true)
 				$fp_cache = ($fp_cache | upsert $cache_key $g_fp)
 			}
-			$out = ($out | merge (unit-keys ($fp_cache | get $cache_key) [$g]))
+			$out = ($out | merge (unit-keys ($fp_cache | get $cache_key) [($g | reject srcs)]))
 		}
 		$out
 	}
@@ -1677,9 +1679,15 @@ def unit-files [inputs: record, paths: list<string>] {
 }
 
 export def unit-keys [fp: record, groups: list] {
-	let groups = ($groups | update files {|g| unit-files $fp.inputs $g.files })
+	let groups = ($groups | upsert files {|g| unit-files $fp.inputs ($g.files? | default []) })
 	let private = ($groups | get files | flatten | group-by { $in })
-	let shared = ($fp.inputs | transpose path digest | where {|row| $row.path not-in $private } | to json -r | hash sha256)
+	let rows = ($fp.inputs | transpose path digest)
+	let shared_rows = ($rows | where {|row| $row.path not-in $private })
+	let shared = ($shared_rows | to json -r | hash sha256)
+	let filtered = ($groups | each {|g| $g.exclude? | default [] } | where {|patterns| $patterns | is-not-empty } | uniq | each {|patterns|
+		let pattern = ($patterns | each {|glob| to-regex --literal-unclosed $glob } | str join "|")
+		{($patterns | to json -r): ($shared_rows | where {|row| $row.path !~ $pattern } | to json -r | hash sha256)}
+	} | into record)
 	let settings = (test-inputs)
 	let names = ($groups | each {|g| $g.env? | default [] } | flatten | uniq)
 	let gate = ($fp.unit_env? | default {})
@@ -1690,14 +1698,24 @@ export def unit-keys [fp: record, groups: list] {
 	}
 	# Shared target inputs remain shared. Legacy rules retain all options.
 	let shared_env = ($gate | columns | where {|name| $name not-in $names })
-	$groups | each {|g|
+	$groups | where {|g| $g.target? == null } | each {|g|
+		# A declared scope reads the whole gate snapshot, including paths
+		# another rule listed as private. Unscoped checks stay conservative.
+		let scope = if ($g.exclude? | is-not-empty) {
+			if ($g.srcs? | is-not-empty) { error make {msg: $"($g.name): choose unit.srcs or unit.exclude"} }
+			$filtered | get ($g.exclude | to json -r)
+		} else if ($g.srcs? | is-empty) { $shared } else {
+			let pattern = ($g.srcs | each {|glob| to-regex --literal-unclosed $glob } | str join "|")
+			$rows | where {|row| $row.path =~ $pattern } | to json -r | hash sha256
+		}
 		let own = ($g.files | each {|path| [$path ($fp.inputs | get ([$path] | into cell-path))] })
 		let selected = ($g.env? | default $available)
 		let options = ($settings.options | where {|pair| $pair.name in $selected })
 		let ambient = ($gate | transpose name digest | where {|pair| $pair.name in $shared_env or $pair.name in $selected })
 		let direct = (environment-pairs ($extra | where {|name| $name in $selected }))
-		let inputs = {seed: (if $g.seeded { $settings.seed }), options: $options, ambient: $ambient, direct: $direct}
-		{$g.name: ([$shared $fp.hash_context $inputs $own] | to json -r | hash sha256)}
+		let inputs = {seed: (if ($g.seeded? | default true) { $settings.seed }), options: $options, ambient: $ambient, direct: $direct}
+		let context = if $g.deps? == false { $fp.unit_context } else { $fp.hash_context }
+		{$g.name: ([$scope $context $inputs $own] | to json -r | hash sha256)}
 	} | into record
 }
 

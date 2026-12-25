@@ -16,6 +16,7 @@ def invoke [fixture: path, verb: string]: nothing -> record {
 def main [] {
 	let fixture = mktemp -d -p ($repo | path join "apps") ".bayt-say-XXXXXXXX"
 	let dir = $"apps/($fixture | path basename)"
+	{tools: {"github:bonisoft3/bayt": "path:../../plugins/bayt"}} | to toml | save ($fixture | path join "mise.local.toml")
 	let graph = '
 package fixture
 import (

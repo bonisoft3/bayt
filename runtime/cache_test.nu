@@ -12,6 +12,7 @@
 # Run with: nu cache_test.nu (from this directory).
 
 use std/assert
+use ./fingerprint.nu [resolve-manifest manifest-fingerprint]
 use ./cache.nu [expand-globs, unsafe-rel-path?, unit-keys]
 
 const cache_nu = (path self | path dirname | path join "cache.nu")
@@ -22,6 +23,7 @@ def main [] {
 	print "Running cache.nu tests...\n"
 
 	test_unit_inputs
+	test_compiled_inputs
 	test_miss_runs_cmd_and_stores
 	test_outs_exclude_filters_store
 	test_outs_exclude_under_a_glob_prefix
@@ -2473,7 +2475,56 @@ def test_unit_inputs [] {
 	let fp = {inputs: {"test/a.ts": "a"}, hash_context: "ctx", unit_env: {}}
 	let group = {name: suite, files: ["test/a.ts"], env: [], seeded: false}
 	let key = (unit-keys $fp [$group])
+	let scoped = {name: report, files: [], srcs: [".pronto/**" "test/mecha-*"], env: [], seeded: false}
+	let roots = {|a, b, c| unit-keys ($fp | update inputs {"test/a.ts": $a, ".pronto/schema.sql": $b, "test/mecha-seed.sql": $c}) [$scoped $group] }
+	let baseline = (do $roots a b c)
+	assert equal $baseline.report (do $roots edit b c).report
+	assert not equal $baseline.suite (do $roots edit b c).suite
+	assert not equal $baseline.report (do $roots a edit c).report
+	assert not equal $baseline.report (do $roots a b edit).report
 	assert equal $key (unit-keys $fp [($group | update files ["./test/"])])
+	assert error { unit-keys $fp [($scoped | insert exclude [test])] }
 	assert error { unit-keys $fp [($group | update files [missing])] }
 	assert error { unit-keys $fp [($group | update env [UNDECLARED])] }
+}
+
+def test_compiled_inputs [] {
+	let root = (mktemp -d)
+	do {
+		cd $root
+		mkdir .bayt
+		let base = {project: app, dir: ".", outs: {globs: [], exclude: []}, state: {globs: []}, cmds: []}
+		$base | merge {name: build, srcs: {globs: [program.txt], exclude: []}, chainedDeps: []} | to json | save .bayt/bayt.build.json
+		$base | merge {name: test, srcs: {globs: ["*.txt"], exclude: []}, chainedDeps: [{name: build, project: app, dir: "."}]} | to json | save .bayt/bayt.test.json
+		for path in [program.txt runtime.txt other.txt] { "a" | save $path }
+		let groups = [
+			{name: compiled, deps: false, exclude: [program.txt]}
+			{name: scoped, deps: false, srcs: [runtime.txt]}
+			{name: ordinary, files: [other.txt]}
+		]
+		let snapshot = {|arg|
+			let resolved = (resolve-manifest .bayt/bayt.test.json | update unit_invocation [$arg])
+			let fp = (manifest-fingerprint $resolved)
+			{gate: $fp.hash, keys: (unit-keys $fp $groups)}
+		}
+		let before = (do $snapshot alpha)
+		"longer" | save -f program.txt
+		let edit = (do $snapshot alpha)
+		assert not equal $before.gate $edit.gate
+		assert not equal $before.keys.ordinary $edit.keys.ordinary
+		for name in [compiled scoped] {
+			assert equal ($before.keys | get $name) ($edit.keys | get $name)
+		}
+		"longer" | save -f other.txt
+		let sibling = (do $snapshot alpha)
+		let args = (do $snapshot beta)
+		"longer" | save -f runtime.txt
+		let runtime = (do $snapshot alpha)
+		for name in [compiled scoped] {
+			assert equal ($edit.keys | get $name) ($sibling.keys | get $name)
+			assert not equal ($sibling.keys | get $name) ($args.keys | get $name)
+			assert not equal ($sibling.keys | get $name) ($runtime.keys | get $name)
+		}
+	}
+	rm -r $root
 }

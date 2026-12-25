@@ -22,17 +22,18 @@ say:
   build:
     do: "nu tests/bayt_test.nu"
   test:
-    unitCache:
-      runtime: runtime/cache.nu
-      root: .
-      sources:
-        - "core/**"
-        - "runtime/**"
-        - "stacks/**"
-        - "tests/**"
-        - "cue.mod/**"
-        - "Dockerfile"
-        - "Dockerfile.runtime"
+    runner:
+      module: stacks/sayt/rules.nu
+      root: ..
+      srcs:
+        - "sayt/**"
+        - "bayt/core/**"
+        - "bayt/runtime/**"
+        - "bayt/stacks/**"
+        - "bayt/tests/**"
+        - "bayt/cue.mod/**"
+        - "bayt/Dockerfile"
+        - "bayt/Dockerfile.runtime"
     rulemap:
       builtin:
         unit: {seeded: false}

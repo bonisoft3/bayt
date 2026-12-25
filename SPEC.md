@@ -391,6 +391,40 @@ arguments and no configured flags is the run its dependents make, its platform
 hidden in both, and sayt sends it as `{}` so both share one stamp and cache
 key.
 
+### Sayt stack
+
+The [[stacks/sayt/gate.cue|Sayt stack]] connects verbs to Taskfile targets.
+Projects that compose individual verbs can include `sayt.tools` to resolve
+the Sayt entry point from a source checkout. The language stacks include it.
+`taskTools` maps command names to Nu scripts beside the runtime directory.
+Installed commands keep their ordinary names.
+
+To generate from a project's rules, import
+`mise:github:bonisoft3/bayt//stacks/sayt/auto-bayt.nu` as the command’s
+`use` and invoke `auto-bayt`. Monorepo projects can use `project:` paths.
+The stack's [[stacks/sayt/rules.nu|rule runner]] handles stamps and
+cache entries for checks without their own targets. A rule with
+`unit.target` delegates verdicts to that target. Its environment inputs
+still participate in the enclosing gate. The stack removes only explicitly
+private paths from the common input set. A suite’s full source list may
+contain shared helpers and cannot establish ownership.
+
+Use `runner.srcs` relative to `runner.root` for the default inputs of a
+direct runner. A rule can declare its own complete `unit.srcs` instead.
+Inside a target, that rule can only select files the gate already tracks.
+Alternatively, `unit.exclude` removes globs from shared inputs. Explicit
+private files still participate. Combining both filters is an error.
+
+By default a rule inherits all prerequisite hashes. Set `unit.deps: false`
+only when every consumed product is already in the rule’s file snapshot.
+The gate still orders and fingerprints prerequisites. The rule retains
+platform, tool bindings, invocation and environment inputs. This lets a
+compiler run without invalidating tests of unchanged output.
+
+When upgrading an existing project, register generation explicitly before
+switching Sayt. Installed projects must pin compatible Sayt and Bayt versions
+together before consuming gates generated with this stack.
+
 ### Reusable tests
 
 Use `bayt.cache.test` when a successful test and its declared reports
