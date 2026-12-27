@@ -460,7 +460,7 @@ command on that hit, which suits a command whose own no-op is expensive, such
 as gradle's daemon start; otherwise it runs the command over the warm outs, and
 it stores the outs after a miss that succeeds. `--similar` restores the closest
 entry as warm state on a miss. The local backend scores its stored entries;
-bazel-remote scores the last successful opt-in entry on the current branch and
+bazel-remote scores the available opt-in entry on the current branch and
 the shared entry for this command, output declaration, and platform; ORAS
 answers no similarity lookup. In a multi-cmd target, non-final cmds restore
 upstream `state.cache: true` deps and run without reading or storing cache
@@ -518,6 +518,58 @@ explicitly via `bayt cache restore-deps --manifest <m>`. `#target.cache.remote`
 (`"readwrite"` default, `"deps-only"`, or `"none"`) controls remote backend
 access per target and can be overridden at runtime with `BAYT_CACHE_REMOTE`
 (`sayt.integrate` defaults to `"none"`).
+
+**Bulk cache transfer.**
+
+Batching changes how Bayt moves cache entries. Each fingerprint retains
+its ordinary Bazel action-cache address. Each payload file retains its
+content digest. A single target can consume a bulk publication, and a
+batch can read results published individually.
+
+Set `BAYT_CACHE_BATCH` to a fresh, absolute, job-private directory shared
+by the participating processes. Keep it outside the source tree and the
+persistent cache. This selects local execution and queues newly stored
+entries. Keep the same `BAYT_CACHE_DIR` available until publication.
+Bayt skips garbage collection in processes using the batch so a
+generation step cannot evict queued snapshots. Discard the batch
+directory at the end of the job and run collection outside the batch.
+
+| Declaration | Exact result | Transfer |
+|---|---|---|
+| `cache.full` without `outs` or `state` | Successful exit | Empty file list |
+| Declared `outs`, including test reports | Output snapshot | Manifest and missing blobs |
+| `state.cache: true` | Includes selected state | Same manifest and blob store |
+| `cache.similar` with files | Candidate for a warm run | Candidate metadata after the exact entry |
+
+With `BAYT_CACHE_URL` configured, `bayt cache prefetch <key>…` retrieves
+action records together. In batch mode, targets declaring files read
+remote results only for explicitly prefetched keys. Bayt fetches missing
+bytes when the target consumes the record. Missing or malformed records
+leave the work to the local runner. File-free `cache.full` targets probe
+automatically. Only these targets and independent file-free checks can
+skip on an empty file list. A target with declared files still needs
+its payload.
+
+After successful execution, `bayt cache publish --bulk` uploads missing
+blobs once across targets, publishes individual action records, then
+publishes similarity metadata. `--results-only` restricts publication to
+file-free successes. Restored results and historical cache contents do
+not enter the queue. A forced run drops its queued result before running,
+even if the command fails. With `BAYT_CACHE_ENABLED=false`, a file-free
+`cache.full` target also bypasses its task stamp.
+
+A target's `cache.remote` governs its own entry. The Sayt stack and
+Pronto integration planner separately fingerprint individual checks
+and group their lookups. The default `none` for `sayt.integrate` keeps
+the enclosing target local. Independent checks can still reuse exact
+results in a batch. Set `BAYT_CACHE_REMOTE=none` to disable exchange
+for the target and its checks together.
+
+Give consumers read access and supply a write credential only to
+trusted publishers. Publish after all producers finish. Retrying a
+publication uses the same immutable snapshot. Backends can retain an
+older similarity pointer after a write. A warm match always runs the
+command and can only provide starting files.
 
 **BuildKit and the tool's own cache.** `COPY --link` keeps one target's srcs
 from invalidating another's layers, cache mounts keep tool caches (`~/.gradle`,

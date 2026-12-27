@@ -32,8 +32,12 @@ def "main cache restore-deps" [--manifest: string] {
 	cache main restore-deps --manifest $manifest
 }
 
-def "main cache publish" [--manifest: string] {
-	cache main publish --manifest $manifest
+def "main cache prefetch" [...keys: string] {
+	cache main prefetch ...$keys
+}
+
+def "main cache publish" [--manifest: string, --bulk, --results-only] {
+	cache main publish --manifest $manifest --bulk=$bulk --results-only=$results_only
 }
 
 def "main cache gc" [--max-bytes: int = 10737418240] {

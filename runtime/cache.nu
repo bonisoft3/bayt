@@ -20,6 +20,7 @@
 #
 # Other env knobs:
 #   BAYT_CACHE_TOKEN     auth bearer for bazel-remote
+#   BAYT_CACHE_BATCH     job-private directory for deferred HTTP publication
 #   BAYT_CACHE_ENABLED   "false" bypasses the wrap entirely
 #   BAYT_CACHE_MAX_SIZE  local-FS GC budget in bytes (default 10GB)
 #   BAYT_CACHE_NO_GC     "true" skips gc at end of generate-bayt
@@ -33,7 +34,7 @@
 # The contract, and how this per-target cache composes with a tool's own
 # per-task cache: SPEC.md#the-cache.
 
-use ./fingerprint.nu [compute-fingerprint, environment-pairs, test-inputs, manifest-fingerprint, manifest-root, masks-dep-input, outs-present, prep-wax, resolve-manifest, write-stamp]
+use ./fingerprint.nu [compact-entry, compute-fingerprint, environment-pairs, test-inputs, manifest-fingerprint, manifest-root, masks-dep-input, outs-present, prep-wax, resolve-manifest, write-stamp]
 use ./ignore.nu [to-regex]
 use ./tools.nu [run-curl, run-oras]
 
@@ -93,7 +94,17 @@ def similarity-score [current: record, entry_meta: record, entry_inputs: record]
 # Backend selection
 # ============================================================================
 
+def batch-dir []: nothing -> string {
+	let dir = ($env.BAYT_CACHE_BATCH? | default "")
+	if ($dir | is-not-empty) {
+		let absolute = if $nu.os-info.name == "windows" { $dir =~ '^(?:[A-Za-z]:[\\/]|[\\/]{2})' } else { $dir | str starts-with "/" }
+		if not $absolute { error make {msg: "BAYT_CACHE_BATCH must be an absolute path"} }
+	}
+	$dir
+}
+
 def backend []: nothing -> string {
+	if (batch-dir | is-not-empty) { return "local" }
 	if (($env.BAYT_CACHE_URL?      | default "") | is-not-empty) { return "bazel" }
 	if (($env.BAYT_CACHE_REGISTRY? | default "") | is-not-empty) { return "oras"  }
 	"local"
@@ -311,7 +322,7 @@ def local-root []: nothing -> path {
 
 # Exact test results are portable independently of the artifact store.
 def test-entry [key: string]: nothing -> path {
-	if $key !~ '^[0-9a-f]{64}$' { error make {msg: "invalid test fingerprint"} }
+	if $key !~ '^[0-9a-f]{64}$' { error make {msg: "invalid result fingerprint"} }
 	(local-root) | path join tests $key
 }
 
@@ -320,12 +331,22 @@ export def test-passed [key: string]: nothing -> bool {
 	($marker | path exists) and ((open --raw $marker) == $key)
 }
 
-export def record-test [key: string] {
+export def record-test [key: string, --local] {
 	write-stamp (test-entry $key | path join passed) $key
+	if not $local and (batch-dir | is-not-empty) and (remote-mode) == "readwrite" {
+		write-stamp (batch-dir | path join results $key) $key
+	}
 }
 
 export def forget-test [key: string] {
 	rm -rf (test-entry $key)
+	forget-pending $key
+}
+
+def forget-pending [key: string] {
+	if (batch-dir | is-not-empty) {
+		for dir in [results payloads fetched] { rm -f (batch-dir | path join $dir $key) }
+	}
 }
 
 # Local entry path, sharded by first 2 hash chars.
@@ -466,7 +487,7 @@ def local-get [key: string, include_globs: list<string> = [], exclude_globs: lis
 # verified entries (winner-takes-all race semantics); quarantine corrupt ones.
 def local-put [key: string, e: record] {
 	let test = ($e.test? | default false)
-	if $test and ($e.outs | is-empty) { record-test $key; return }
+	if $e.compact { record-test $key --local=(not $e.share); return }
 	let entry = if $test { test-entry $key } else { local-entry $key }
 	if ($entry | path exists) {
 		if (local-verify $entry) { return }
@@ -633,6 +654,138 @@ def bazel-curl [flags: list<string>, lines: list<string>]: nothing -> record {
 	$res
 }
 
+# A remote action may arrive as bytes or text. Only an actual empty
+# JSON array can satisfy a file-free check.
+def action-rows [body: any] {
+	let rows = try { $body | into binary | decode utf-8 | from json --strict } catch { return null }
+	if ($rows | describe) !~ '^(list|table)<' { return null }
+	for row in $rows {
+		if ($row | describe) !~ '^record' or (unsafe-rel-path? $row.path?) { return null }
+		if ($row.sha256? | describe) != "string" or $row.sha256 !~ '^[0-9a-f]{64}$' { return null }
+		if ($row.size? | describe) != "int" or $row.size < 0 { return null }
+		if $row.exec? != null and ($row.exec | describe) != "bool" { return null }
+	}
+	$rows
+}
+
+export def "main prefetch" [...keys: string] {
+	if (batch-dir | is-empty) or (bazel-url | is-empty) { error make {msg: "prefetch needs BAYT_CACHE_BATCH and BAYT_CACHE_URL"} }
+	restore-results $keys
+}
+
+def fetched [key: string] {
+	(batch-dir) | path join fetched $key
+}
+
+export def restore-results [keys: list] {
+	if (batch-dir | is-empty) or (bazel-url | is-empty) or not (cache-enabled) or (remote-mode) != "readwrite" { return }
+	let missing = ($keys | uniq | where {|k| not (test-passed $k) and not (fetched $k | path exists) })
+	if ($missing | is-empty) { return }
+	let dir = (mktemp -d)
+	let lines = ($missing | each {|k| [
+		$"url = (curl-quote $"(bazel-url)/ac/(bazel-ac-key $k)")"
+		$"output = (curl-quote ($dir | path join $k))"
+	] } | flatten)
+	let res = (bazel-curl [--location --max-time 15 --write-out "%{exitcode} %{http_code} %{url}\n"] $lines)
+	let responses = ($res.stdout | lines | parse "{exit} {code} {url}")
+	let ok = ($responses | where {|r| $r.exit == "0" and $r.code == "200" } | get url)
+	let errors = ($responses | where {|r| $r.code not-in ["200" "404"] } | get code | uniq)
+	mut hits = 0
+	for k in $missing {
+		let file = ($dir | path join $k)
+		if $"(bazel-url)/ac/(bazel-ac-key $k)" in $ok and ($file | path exists) {
+			let rows = (action-rows (open --raw $file))
+			if $rows == null { continue }
+			if ($rows | is-empty) {
+				record-test $k --local
+			} else {
+				write-stamp (fetched $k) ($rows | to json -r)
+			}
+			$hits += 1
+		}
+	}
+	rm -rf $dir
+	print -e $"BAYT_CACHE BULK restored ($hits)/($missing | length)"
+	if $res.exit_code != 0 or ($errors | is-not-empty) or ($responses | any {|r| $r.exit != "0" }) {
+		print -e $"BAYT_CACHE warn: incomplete lookup ($errors | str join ',') ($res.stderr | str trim) — uncached actions will run"
+	}
+}
+
+def upload-batch [items: list, --blobs] {
+	if ($items | is-empty) { return }
+	let sink = if $nu.os-info.name == "windows" { "NUL" } else { "/dev/null" }
+	let lines = ($items | each {|item| [
+		$"url = (curl-quote $item.url)"
+		$"upload-file = (curl-quote $item.file)"
+		$"output = (curl-quote $sink)"
+	] } | flatten)
+	let flags = if $blobs { [--header "Content-Type: application/octet-stream"] } else { [--header "Content-Type: application/json" --max-time "30"] }
+	let res = (bazel-curl ([--fail --write-out "%{exitcode} %{http_code}\n"] ++ $flags) $lines)
+	let accepted = ($res.stdout | lines | where $it =~ '^0 2[0-9]{2}$' | length)
+	if $res.exit_code != 0 or $accepted != ($items | length) {
+		error make {msg: $"cache upload accepted ($accepted)/($items | length): ($res.stderr | str trim)"}
+	}
+}
+
+# Queue references to immutable snapshots. A later target can overwrite the
+# workspace before publication, including outputs shared with its dependencies.
+def queue-payload [key: string, e: record] {
+	if not $e.share or $e.compact or (batch-dir | is-empty) { return }
+	let kind = if $e.test { "report" } else if ($e.similar? | default false) and $e.meta.scope? != null { "similar" } else { "regular" }
+	write-stamp (batch-dir | path join payloads $key) $kind
+}
+
+def publish-batch [results_only: bool] {
+	if not (cache-enabled) or (remote-mode) != "readwrite" { return }
+	if (batch-dir | is-empty) or (bazel-url | is-empty) { error make {msg: "bulk publication needs BAYT_CACHE_BATCH and BAYT_CACHE_URL"} }
+	let root = (batch-dir)
+	let results = ($root | path join results)
+	let payloads = ($root | path join payloads)
+	let actions = ($root | path join actions)
+	let empty = ($root | path join empty)
+	mkdir $actions
+	'[]' | save -f $empty
+	mut entries = []
+	mut blobs = []
+	mut pointers = []
+	if ($results | path exists) {
+		for key in (ls $results | get name | path basename) {
+			if (test-passed $key) and (open --raw ($results | path join $key)) == $key {
+				$entries ++= [{url: $"(bazel-url)/ac/(bazel-ac-key $key)", file: $empty}]
+			}
+		}
+	}
+	if not $results_only and ($payloads | path exists) {
+		for key in (ls $payloads | sort-by modified | get name | path basename) {
+			if $key !~ '^[0-9a-f]{64}$' { error make {msg: "invalid pending fingerprint"} }
+			let kind = (open --raw ($payloads | path join $key))
+			let entry = if $kind == "report" { test-entry $key } else { local-entry $key }
+			let base = ($entry | path join outs | path expand)
+			let rows = (open --raw ($entry | path join outs.manifest.json) | from json | each {|r|
+				if (unsafe-rel-path? $r.path) or not (dst-inside-workspace? $base $r.path) { error make {msg: "unsafe cached output"} }
+				let src = ($base | path join $r.path)
+				if (open --raw $src | hash sha256) != $r.sha256 { error make {msg: $"corrupt cached output ($key)"} }
+				$r | upsert exec (is-exec $src)
+			})
+			$blobs ++= ($rows | each {|r| {sha256: $r.sha256, path: ($base | path join $r.path)} })
+			let file = ($actions | path join $key)
+			$rows | to json -r | save -f $file
+			$entries ++= [{url: $"(bazel-url)/ac/(bazel-ac-key $key)", file: $file}]
+			if $kind == "similar" and ($rows | is-not-empty) {
+				let meta = (open --raw ($entry | path join metadata.json) | from json)
+				let inputs = (open --raw ($entry | path join srcs.manifest.json) | from json | each {|r| {$r.path: $r.hash} } | into record)
+				let pointer = ($actions | path join $"($key).pointer")
+				{key: $key, meta: $meta, inputs: $inputs} | to json -r | save -f $pointer
+				$pointers ++= (bazel-pointers $meta | each {|url| {url: $url, file: $pointer} })
+			}
+		}
+	}
+	bazel-upload "" $blobs
+	upload-batch $entries
+	upload-batch ($pointers | reverse | uniq-by url)
+	print -e $"BAYT_CACHE BULK published ($entries | length)"
+}
+
 def bazel-fetch [stage: string, rows: list<record>]: nothing -> nothing {
 	if ($rows | is-empty) { return }
 	let lines = ($rows | each { |r| [
@@ -663,11 +816,9 @@ def bazel-upload [cwd: string, rows: list<record>]: nothing -> nothing {
 		| each { |l| $l.url | split row "/" | last })
 	let missing = ($blobs | where { |r| $r.sha256 not-in $present })
 	if ($missing | is-empty) { return }
-	let put = (bazel-curl [--fail] (["header = \"Content-Type: application/octet-stream\""] ++ ($missing | each { |r| [
-		$"url = (curl-quote $"(bazel-url)/cas/($r.sha256)")"
-		$"upload-file = (curl-quote ($cwd | path join $r.path))"
-	] } | flatten)))
-	if $put.exit_code != 0 { error make { msg: $"cas upload: ($put.stderr | str trim)" } }
+	upload-batch --blobs ($missing | each {|r|
+		{url: $"(bazel-url)/cas/($r.sha256)", file: ($cwd | path join $r.path)}
+	})
 }
 
 export def unsafe-rel-path? [p: any]: nothing -> bool {
@@ -682,20 +833,13 @@ export def unsafe-rel-path? [p: any]: nothing -> bool {
 }
 
 def bazel-get [key: string, include_globs: list<string> = [], exclude_globs: list<string> = []]: nothing -> record {
-	let body = try { http get --headers (bazel-headers) --raw $"(bazel-url)/ac/(bazel-ac-key $key)" } catch { return {hit: false, paths: []} }
-	if ($body | is-empty) { return {hit: false, paths: []} }
-	# `http get --raw` yields a string for a text content-type and binary
-	# otherwise, and depot serves a small entry as text/plain.
-	let rows = try { $body | into binary | decode utf-8 | from json } catch { return {hit: false, paths: []} }
-	# nushell describes uniform records as `table<…>` and only the empty
-	# list as `list<any>`; an entry is legitimately either.
-	let shape = ($rows | describe)
-	if not (($shape | str starts-with "table") or ($shape | str starts-with "list")) { return {hit: false, paths: []} }
-	# Paths come off the wire and are joined onto cwd, so one escaping the
-	# workspace would write outside it.
-	if ($rows | any { |r| unsafe-rel-path? ($r | get -o path) }) {
-		return {hit: false, paths: []}
+	let body = if (batch-dir | is-not-empty) and (fetched $key | path exists) {
+		open --raw (fetched $key)
+	} else {
+		try { http get --headers (bazel-headers) --raw $"(bazel-url)/ac/(bazel-ac-key $key)" } catch { return {hit: false, paths: []} }
 	}
+	let rows = (action-rows $body)
+	if $rows == null { return {hit: false, paths: []} }
 
 	let rows = if ($include_globs | is-empty) { $rows } else {
 		$rows | where { |r| path-matches-globs $r.path $include_globs $exclude_globs }
@@ -920,13 +1064,19 @@ def backend-get-result [project: string, target: string, key: string, include_gl
 
 def backend-get [m: record, key: string]: nothing -> bool {
 	let test = ($m.cache?.test? | default false)
+	if (compact-entry $m) and (backend) == "local" {
+		if (remote-mode $m) == "readwrite" { restore-results [$key] }
+		return (test-passed $key)
+	}
 	let hit = if $test and (backend) == "local" {
-		if ($m.outs.globs | is-empty) { return (test-passed $key) }
 		(local-get $key [] [] true).hit
 	} else {
 		(backend-get-result $m.project $m.name $key).hit
 	}
-	$hit and (not $test or (outs-present $m.outs.globs))
+	let found = if not $hit and (batch-dir | is-not-empty) and (bazel-url | is-not-empty) and (remote-mode $m) == "readwrite" and (fetched $key | path exists) {
+		(bazel-get $key).hit
+	} else { $hit }
+	$found and (not $test or (outs-present $m.outs.globs))
 }
 
 def backend-has [project: string, target: string, key: string]: nothing -> bool {
@@ -964,7 +1114,7 @@ def backend-put [project: string, target: string, key: string, e: record] {
 			}
 		}
 		"oras"  => { oras-put  $project $target $key $e }
-		_       => { local-put $key $e }
+		_       => { local-put $key $e; queue-payload $key $e }
 	}
 }
 
@@ -1197,8 +1347,13 @@ export def "main restore-deps" [
 # `cache.nu publish` — publish target-wide outs/state if not already present under
 # the target-wide key (used by multi-cmd wrappers when only non-final cmds ran).
 export def "main publish" [
+	--bulk
+	--results-only
 	--manifest: string                        # path to .bayt/bayt.<verb>.json
 ] {
+	if $bulk and ($manifest | is-not-empty) { error make {msg: "publish expects either --bulk or --manifest"} }
+	if $bulk { publish-batch $results_only; return }
+	if $results_only { error make {msg: "--results-only requires --bulk"} }
 	if ($manifest | is-empty) { error make { msg: "cache.nu publish: --manifest required" } }
 	remote-mode | ignore
 	if not ($manifest | path exists) { return }
@@ -1213,9 +1368,11 @@ export def "main publish" [
 		return
 	}
 	let test = ($m_raw.cache?.test? | default false)
-	if not $test and (backend-has $spec.project $spec.target $spec.key) { return }
+	if (compact-entry $m_raw) and (backend) == "local" {
+		if (test-passed $spec.key) { return }
+	} else if not $test and (backend-has $spec.project $spec.target $spec.key) { return }
 	backend-put $spec.project $spec.target $spec.key {
-		test: $test,
+		test: $test, compact: (compact-entry $m_raw), share: ($rmode == "readwrite"),
 		outs: $spec.outs,
 		outs_exclude: $spec.outs_exclude,
 		state: $spec.state,
@@ -1249,11 +1406,12 @@ export def --wrapped "main run" [
 	let m_raw = (open --raw $manifest | from json)
 	let test = ($m_raw.cache?.test? | default false)
 	if not (cache-enabled) {
-		let spec = if ($env.BAYT_UNIT_GROUPS? | is-not-empty) or ($test and (backend) == "local") {
+		let forget = ($test or (compact-entry $m_raw)) and (backend) == "local"
+		let spec = if $forget or (batch-dir | is-not-empty) or ($env.BAYT_UNIT_GROUPS? | is-not-empty) {
 			target-cache-spec $manifest $m_raw
 		} else { null }
 		if $spec != null and $spec.ok {
-			if $test and (backend) == "local" { forget-test $spec.key }
+			if $forget { forget-test $spec.key } else { forget-pending $spec.key }
 			if $spec.target == "test" and ($env.BAYT_UNIT_GROUPS? | is-not-empty) and ($spec.outs | is-empty) and ($m_raw.state?.globs? | is-empty) {
 				let keys = (unit-keys $spec ($env.BAYT_UNIT_GROUPS | from json))
 				exit (with-env {BAYT_UNIT_KEYS: ($keys | to json -r)} { run-cmd $cmd_args })
@@ -1386,7 +1544,7 @@ export def --wrapped "main run" [
 		# PUT failure means caching is broken for the user explicitly
 		# opted into backend.
 		backend-put $project $target $key {
-			test: $test,
+			test: $test, compact: (compact-entry $m_raw), share: ($rmode == "readwrite"),
 			outs: $outs,
 			outs_exclude: $outs_exclude,
 			state: $state,
@@ -1557,6 +1715,8 @@ export def "main gc" [
 	--if-due                                  # walk only if the last walk is older than the interval
 ] {
 	if (backend) != "local" { return }                       # remote backends self-manage
+	# A queued publication still needs the immutable files under the local cache.
+	if (batch-dir | is-not-empty) { return }
 	if (($env.BAYT_CACHE_NO_GC? | default "") == "true") { return }
 	let root = (local-root)
 	if not ($root | path exists) { return }
@@ -1724,11 +1884,13 @@ def main [] {
 	print ""
 	print "Subcommands:"
 	print "  run --manifest <path> [--cmd <name>] [--full] [--similar] -- <cmd...>"
+	print "  prefetch <fingerprints...>"
+	print "  publish --manifest <path> | --bulk [--results-only]"
 	print "  gc [--max-bytes <N>] [--if-due]"
 	print "  status"
 	print "  clear"
 	print ""
 	print "Env: BAYT_CACHE_URL | BAYT_CACHE_REGISTRY | BAYT_CACHE_DIR (selects backend)"
-	print "     BAYT_CACHE_TOKEN, BAYT_CACHE_ENABLED, BAYT_CACHE_MAX_SIZE, BAYT_CACHE_NO_GC,"
+	print "     BAYT_CACHE_TOKEN, BAYT_CACHE_BATCH, BAYT_CACHE_ENABLED, BAYT_CACHE_MAX_SIZE, BAYT_CACHE_NO_GC,"
 	print "     BAYT_CACHE_GC_INTERVAL (seconds between `gc --if-due` walks, default 3600)"
 }

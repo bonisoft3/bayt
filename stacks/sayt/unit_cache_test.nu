@@ -33,7 +33,7 @@ def main [] {
 	mkdir ($app | path join ".bayt") ($app | path join ".pronto/bayt")
 	do {
 		cd $app
-		hide-env -i BAYT_CACHE_URL BAYT_CACHE_REGISTRY BAYT_CACHE_REMOTE BAYT_UNIT_KEYS BAYT_UNIT_GROUPS
+		hide-env -i BAYT_CACHE_BATCH BAYT_CACHE_URL BAYT_CACHE_REGISTRY BAYT_CACHE_REMOTE BAYT_UNIT_KEYS BAYT_UNIT_GROUPS
 		$env.BAYT_CACHE_DIR = ($fixture | path join "cache")
 		$env.SAYT_VERBOSITY = "verbose"
 		$env.BATTERY_SEED = "alpha"
@@ -137,7 +137,7 @@ def test-bayt-json [] {
 	mkdir ($app | path join ".bayt")
 	do {
 		cd $app
-		hide-env -i BAYT_CACHE_URL BAYT_CACHE_REGISTRY BAYT_CACHE_REMOTE BAYT_UNIT_KEYS BAYT_UNIT_GROUPS
+		hide-env -i BAYT_CACHE_BATCH BAYT_CACHE_URL BAYT_CACHE_REGISTRY BAYT_CACHE_REMOTE BAYT_UNIT_KEYS BAYT_UNIT_GROUPS
 		$env.BAYT_CACHE_DIR = ($fixture | path join "cache")
 		$env.SAYT_VERBOSITY = "verbose"
 		$env.BAYT_CACHE_ENABLED = "true"

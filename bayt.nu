@@ -37,6 +37,16 @@ def "main cache check" [--manifest: string, --stamp-file: string, --outs-only] {
 	cache main check --manifest $manifest --stamp-file $stamp_file --outs-only=$outs_only
 }
 
+def "main cache prefetch" [...keys: string] {
+	use runtime/cache.nu
+	cache main prefetch ...$keys
+}
+
+def "main cache publish" [--manifest: string, --bulk, --results-only] {
+	use runtime/cache.nu
+	cache main publish --manifest $manifest --bulk=$bulk --results-only=$results_only
+}
+
 def "main cache gc" [--max-bytes: int = 10737418240] {
 	use runtime/cache.nu
 	cache main gc --max-bytes $max_bytes

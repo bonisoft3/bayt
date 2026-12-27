@@ -1,11 +1,15 @@
-use ../../runtime/cache.nu [test-passed record-test forget-test]
+use ../../runtime/cache.nu [test-passed record-test forget-test restore-results]
 use ../../runtime/fingerprint.nu write-stamp
 
 export def rule-keys [roots: record, rules: list, verb: string, platform: string, args: list, config: record] {
-	$rules | where {|r| $r.name in $roots } | each {|r|
+	let keys = ($rules | where {|r| $r.name in $roots } | each {|r|
 		let key = ([($roots | get $r.name) $verb $platform $args $config.args? $r] | to json -r | hash sha256)
 		{$r.name: $key}
-	} | into record
+	} | into record)
+	if ($env.BAYT_CACHE_DIR? | is-not-empty) {
+		restore-results ($rules | where {|r| $r.name in $keys and $r.unit?.target? == null and ($r.unit?.outputs? | is-empty) } | each {|r| $keys | get $r.name })
+	}
+	$keys
 }
 
 export def cached [keys: record, verb: string, rule: record, run: closure] {

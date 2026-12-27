@@ -34,7 +34,7 @@ out: bayt.#render & {
 	let fixture = (mktemp -d)
 	do {
 		cd $fixture
-		hide-env -i PROBE_MODE BAYT_CACHE_URL BAYT_CACHE_REGISTRY BAYT_CACHE_ENABLED
+		hide-env -i PROBE_MODE BAYT_CACHE_BATCH BAYT_CACHE_URL BAYT_CACHE_REGISTRY BAYT_CACHE_ENABLED
 		$env.BAYT_CACHE_DIR = ($fixture | path join "cache")
 		mkdir .bayt bayt
 		cp -r ($root | path join runtime) bayt

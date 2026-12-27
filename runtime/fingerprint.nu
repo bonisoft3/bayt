@@ -1020,7 +1020,7 @@ export def resolve-manifest [manifest: string, cmd: string = "", view: string = 
   let names = (($m.srcs.env? | default []) ++ $scope.env | uniq | sort)
   let pairs = (environment-pairs $names ($m.env? | default {}))
   let ambient = if ($pairs | is-empty) { [] } else { [({env: $pairs} | to json -r | hash sha256)] }
-  let test = ($m.name == "test" or ($m.cache?.test? | default false))
+  let test = ($m.name == "test" or ($m.cache?.test? | default false) or (compact-entry $m))
   {
     force: (($env.BAYT_CACHE_ENABLED? == "false") and (($invocation | is-not-empty) or ($test and not $all_cmds)))
     env_names: $names
@@ -1182,4 +1182,8 @@ export def main [
   } else {
     emit-rows $fp.inputs $docker $json
   }
+}
+
+export def compact-entry [m: record]: nothing -> bool {
+	(($m.cache?.full? | default false) or ($m.cache?.test? | default false)) and ($m.outs?.globs? | is-empty) and ($m.state?.globs? | is-empty)
 }

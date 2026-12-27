@@ -13,13 +13,13 @@
 
 use std/assert
 use ./fingerprint.nu [resolve-manifest manifest-fingerprint]
-use ./cache.nu [expand-globs, unsafe-rel-path?, unit-keys]
+use ./cache.nu [expand-globs, unsafe-rel-path?, unit-keys, record-test, forget-test, test-passed, restore-results]
 
 const cache_nu = (path self | path dirname | path join "cache.nu")
 const fingerprint_nu = (path self | path dirname | path join "fingerprint.nu")
 
 def main [] {
-	hide-env -i BAYT_CACHE_URL BAYT_CACHE_TOKEN BAYT_CACHE_REGISTRY BAYT_CACHE_ENABLED
+	hide-env -i BAYT_CACHE_URL BAYT_CACHE_TOKEN BAYT_CACHE_REGISTRY BAYT_CACHE_ENABLED BAYT_CACHE_BATCH
 	print "Running cache.nu tests...\n"
 
 	test_unit_inputs
@@ -1674,6 +1674,135 @@ def test_restore_dep_states_propagates_metadata_errors [] {
 	print "  ok\n"
 }
 
+def test-bulk [url: string, root: string, log: string] {
+	let fix = (make-fixture)
+	let batch = ($root | path join pending)
+	let runtime = ($cache_nu | path dirname)
+	let bad = (with-env {BAYT_CACHE_BATCH: "relative", BAYT_CACHE_URL: $url} {
+		do { ^nu $cache_nu publish --bulk } | complete
+	})
+	assert ($bad.exit_code != 0 and ($bad.stderr | str contains "absolute path"))
+	let old = ("historical" | hash sha256)
+	let fresh = ("fresh" | hash sha256)
+	let denied = ("private" | hash sha256)
+	let forgotten = ("forced" | hash sha256)
+	let build = {||
+		^nu $cache_nu run --manifest $fix.manifest --full --similar -- sh -ec 'echo old > output.txt; chmod +x output.txt; echo warm > state'
+	}
+	cd $fix.project
+	open $fix.manifest | update name compile | update state {cache: true, globs: ["state"]} | to json | save -f $fix.manifest
+	"" | save -f $log
+	with-env {BAYT_CACHE_DIR: $fix.cache} { record-test $old }
+	with-env {BAYT_CACHE_DIR: $fix.cache, BAYT_CACHE_BATCH: $batch, BAYT_CACHE_BRANCH: "producer", BAYT_CACHE_URL: $url} {
+		do $build
+		record-test $fresh
+		record-test $forgotten
+		forget-test $forgotten
+		with-env {BAYT_CACHE_REMOTE: none} { record-test $denied }
+		assert equal (open --raw $log) ""
+		# Only the snapshot remains available when the publisher starts.
+		rm output.txt state
+		^nu $cache_nu gc --max-bytes 0
+		^nu ($runtime | path join .. bayt.nu) cache publish --bulk --results-only
+		assert equal (open --raw $log | lines | length) 1
+		^nu ($runtime | path join bayt.nu) cache publish --bulk
+	}
+	let requests = (open --raw $log | lines)
+	assert equal ($requests | where $it =~ '^PUT /cas/' | length) 2
+	let reader = ($root | path join reader)
+	with-env {BAYT_CACHE_URL: $url, BAYT_CACHE_BATCH: $reader, BAYT_CACHE_DIR: ($root | path join cold)} {
+		let action = (ls ($batch | path join payloads) | first | get name | path basename)
+		"" | save -f $log
+		^nu $cache_nu prefetch $old $fresh $denied $forgotten $fresh $action
+		assert not (test-passed $action)
+		^nu $cache_nu run --manifest $fix.manifest --full -- sh -c 'exit 7'
+		assert equal (open --raw state | str trim) "warm"
+		rm output.txt state
+		let requests = (open --raw $log | lines)
+		assert equal ($requests | where $it =~ '^GET /ac/' | length) 5
+		assert equal ($requests | where $it =~ '^GET /cas/' | length) 2
+		assert not ($requests | any {|line| $line =~ '^PUT' })
+		assert (test-passed $fresh)
+		for key in [$old $denied $forgotten] { assert not (test-passed $key) }
+		assert not (($reader | path join results) | path exists)
+		let count = (open --raw $log | lines | length)
+		restore-results [$fresh]
+		with-env {BAYT_CACHE_ENABLED: "false"} { restore-results [$old] }
+		with-env {BAYT_CACHE_REMOTE: "deps-only"} { restore-results [$old] }
+		assert equal (open --raw $log | lines | length) $count
+	}
+	# Corrupt responses must not poison the batch or block a subsequent lookup.
+	with-env {BAYT_CACHE_URL: $url, BAYT_CACHE_BATCH: $reader, BAYT_CACHE_DIR: ($root | path join cold)} {
+		for body in [0x[fffe] '{"invalid":true}' '[{"path":"../escape"}]'] {
+			let key = ($body | hash sha256)
+			let slot = ($"bayt-ac-v2:($key)" | hash sha256)
+			http put --content-type application/octet-stream $"($url)/ac/($slot)" ($body | into binary) | ignore
+			restore-results [$key]
+			assert not (test-passed $key)
+			assert not (($reader | path join fetched $key) | path exists)
+		}
+	}
+	# An ordinary client can skip the original command and warm a changed one.
+	with-env {BAYT_CACHE_URL: $url, BAYT_CACHE_BRANCH: "other"} {
+		^nu $cache_nu run --manifest $fix.manifest --full -- sh -c 'exit 7'
+		assert equal (open --raw output.txt | str trim) "old"
+		^sh -ec 'test -x output.txt'
+		rm output.txt state
+		"changed" | save -f input.txt
+		let warm = (do { ^nu $cache_nu run --manifest $fix.manifest --full --similar -- sh -ec 'grep -qx warm state; grep -qx old output.txt; echo new > output.txt' } | complete)
+		assert equal $warm.exit_code 0 $warm.stderr
+		assert ($warm.stderr | str contains "BAYT_CACHE WARM")
+		assert equal (open --raw output.txt | str trim) "new"
+	}
+	# Even a failing forced rerun must revoke a pending artifact publication.
+	with-env {BAYT_CACHE_BATCH: ($root | path join forced), BAYT_CACHE_DIR: $fix.cache, BAYT_CACHE_URL: $url} {
+		"force" | save -f input.txt
+		do $build
+		assert equal (ls ($root | path join forced payloads) | length) 1
+		let failed = (with-env {BAYT_CACHE_ENABLED: "false"} {
+			do { ^nu $cache_nu run --manifest $fix.manifest --full --similar -- sh -c 'exit 7' } | complete
+		})
+		assert equal $failed.exit_code 7
+		"" | save -f $log
+		^nu $cache_nu publish --bulk
+		assert equal (open --raw $log) ""
+	}
+	# A 307 on one PUT leaves curl successful but the action incomplete.
+	with-env {BAYT_CACHE_BATCH: ($root | path join rejected), BAYT_CACHE_DIR: $fix.cache, BAYT_CACHE_URL: $url} {
+		"rejected" | save -f input.txt
+		^nu $cache_nu run --manifest $fix.manifest --full --similar -- sh -ec 'printf redirect-this-blob > output.txt; echo valid > state'
+		"" | save -f $log
+		let rejected = (do { ^nu $cache_nu publish --bulk } | complete)
+		assert ($rejected.exit_code != 0)
+		assert ($rejected.stderr | str contains "accepted 1/2")
+		assert not ((open --raw $log) | str contains "PUT /ac/")
+	}
+	# A file-free full target needs no test annotation. Its reader may
+	# skip on the ordinary action, even without sharing the local cache.
+	let lint = ($fix.project | path join lint.json)
+	open $fix.manifest | update name lint | update outs.globs [] | update state {globs: []} | upsert cache {full: true} | to json | save -f $lint
+	let pending = ($root | path join lint-batch)
+	with-env {BAYT_CACHE_BATCH: $pending, BAYT_CACHE_URL: $url, BAYT_CACHE_DIR: $fix.cache} {
+		"" | save -f $log
+		^nu $cache_nu run --manifest $lint --full -- sh -c "exit 0"
+		assert not ((open --raw $log) | str contains "PUT ")
+		^nu $cache_nu publish --bulk --results-only
+		assert equal (open --raw $log | lines | where $it =~ '^PUT /ac/' | length) 1
+	}
+	with-env {BAYT_CACHE_URL: $url, BAYT_CACHE_DIR: ($root | path join lint-cold)} {
+		^nu $cache_nu run --manifest $lint --full -- sh -c 'exit 8'
+		with-env {BAYT_CACHE_BATCH: ($root | path join second)} {
+			^nu $cache_nu run --manifest $lint --full -- sh -c 'exit 9'
+			^nu $cache_nu publish --manifest $lint
+			assert not (($root | path join second results) | path exists)
+			"unseen" | save -f input.txt
+			let failed = (do { ^nu $cache_nu run --manifest $lint --full -- sh -c 'exit 6' } | complete)
+			assert equal $failed.exit_code 6
+			assert not (($root | path join second results) | path exists)
+		}
+	}
+}
+
 # cache.remote ("readwrite" | "deps-only" | "none") and runtime BAYT_CACHE_REMOTE
 # override tested against a local mock bazel-remote HTTP server.
 def test_remote_mode_policies_and_validation [] {
@@ -1715,6 +1844,9 @@ class H(http.server.BaseHTTPRequestHandler):
         self._log()
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
+        if self.path.startswith("/cas/") and body == b"redirect-this-blob":
+            self.send_response(307); self.send_header("Content-Length", "0"); self.end_headers()
+            return
         if self.path.startswith("/cas/"): blobs[self.path.removeprefix("/cas/")] = body
         elif self.path.startswith("/ac/"): ac[self.path.removeprefix("/ac/")] = body
         self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
@@ -1846,6 +1978,7 @@ srv.serve_forever()
 		assert ((open ($fix.project | path join "cache" "index" "b") | str trim) == "i")
 		assert (not (($fix.project | path join "cache" "objects" "skip_me") | path exists))
 		assert (not (($fix.project | path join "cache" "skipdir" "sub" "f") | path exists))
+		test-bulk $url $srv_dir $log_file
 	} catch { |err|
 		^kill $py_pid o> /dev/null e> /dev/null
 		rm -rf $srv_dir
