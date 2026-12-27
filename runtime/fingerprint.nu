@@ -753,14 +753,16 @@ export def closure-hash [
 # caller that runs before go-task has run the deps needs it: a dep's stamp is
 # only refreshed when the dep runs, so until then it can hold a hash from
 # before an edit.
-export def manifest-fingerprint [r: record, docker: bool = false, all_cmds: bool = false, walk: bool = false, index: record = {}, trees: any = null, indexes: record = {}, trees_by_root: record = {}]: nothing -> record {
+# A single read-only plan can pass its dependency memo to sibling targets
+# with the same walk and Docker settings. Each target still hashes its own inputs.
+export def manifest-fingerprint [r: record, docker: bool = false, all_cmds: bool = false, walk: bool = false, index: record = {}, trees: any = null, indexes: record = {}, trees_by_root: record = {}, --memo: record = {}]: nothing -> record {
   let root_exp = ($r.root | path expand)
   let root_cp = ([$root_exp] | into cell-path)
   let ri = (get-root-index $indexes $root_exp $index)
   # Once per invocation, above the fan-out: every dep below reads this.
   let sr = (ensure-root-scopes $r $docker $all_cmds $walk $trees $trees_by_root)
   if not $sr.ok { error make { msg: $sr.err } }
-  let dr = (dep-hashes ($r.deps? | default []) $docker {} $all_cmds $walk {} $ri.indexes $sr.trees_by_root {})
+  let dr = (dep-hashes ($r.deps? | default []) $docker $memo $all_cmds $walk {} $ri.indexes $sr.trees_by_root {})
   if not $dr.ok { error make { msg: $dr.err } }
   let root_trees = (($dr.trees_by_root | get $root_cp).trees)
   let ctx = (context-hashes ($r.contexts? | default []) $docker $root_exp {} $root_trees $dr.indexes $dr.dirty)

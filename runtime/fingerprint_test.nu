@@ -8,7 +8,7 @@
 # the git-mode path (ls-files).
 
 use std/assert
-use ./fingerprint.nu [closure-hash, closure-hash-try, compute-fingerprint, manifest-fingerprint, manifest-root, outs-present, scope-list]
+use ./fingerprint.nu [closure-hash, closure-hash-try, compute-fingerprint, manifest-fingerprint, manifest-root, outs-present, resolve-manifest, scope-list]
 use ./tools.nu [parse-httpcheck-args, parse-portcheck-port]
 use ./where.nu [resolve]
 
@@ -1265,6 +1265,15 @@ def test_closure_hash_retains_cold_file_hashes_in_memory [] {
 	assert $memoized.ok $memoized.err
 	assert equal $baseline_r2.hash $memoized.hash "a bound view already in the memo needs no index lookup"
 	let poisoned_r2 = (closure-hash-try $m2 "" false {} "" true false {} null null $poisoned_indexes)
+
+	let first = (manifest-fingerprint (resolve-manifest $m1))
+	let sibling = (resolve-manifest $m2)
+	let independent = (manifest-fingerprint $sibling)
+	let shared = (manifest-fingerprint $sibling --memo $first.memo)
+	assert equal $shared.hash $independent.hash
+	assert equal $shared.inputs $independent.inputs
+	assert not equal $shared.hash $first.hash
+	assert not equal (manifest-fingerprint $sibling --memo $poisoned_r2.memo).hash $shared.hash
 	rm -rf $tmp
 	assert $baseline_r2.ok $baseline_r2.err
 	assert $poisoned_r2.ok $poisoned_r2.err
