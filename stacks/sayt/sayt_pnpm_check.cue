@@ -1,7 +1,12 @@
 // sayt_pnpm_check.cue — dogfood check for sayt.pnpm consumers.
 package sayt
 
-import Pnpm "github.com/bonisoft3/bayt/stacks/pnpm"
+import (
+	"list"
+	Pnpm "github.com/bonisoft3/bayt/stacks/pnpm"
+)
+
+_workspaceIgnore: list.Contains(pnpmWorkspace.targets["setup-js"].srcs.globs, "[.]gitignore") & true
 
 // --- P1: Minimal web consumer.
 _p1: pnpm & {
