@@ -100,6 +100,7 @@ def main [] {
 	test_outs_present_symlinks_braces_and_route_parens
 	test_extensionless_manifest_plan_and_json_stamp_file
 	test_where_unknown_target_and_microcheck_arg_parsing
+	test_probe_runs_without_loading_bayt
 
 	print "\nAll fingerprint.nu tests passed!"
 }
@@ -1525,5 +1526,23 @@ def test_where_unknown_target_and_microcheck_arg_parsing [] {
 	assert equal $parsed.url "http://127.0.0.1:8080/health"
 	assert equal (parse-portcheck-port ["--port=8080"]) "8080"
 	assert equal (parse-portcheck-port ["--port" "9090"]) "9090"
+	print "  ok\n"
+}
+
+# Each probe once loaded all of bayt. Twenty services probed every second kept
+# two CPUs busy, and snapcards' browser suites ran up to 24 times slower.
+def test_probe_runs_without_loading_bayt [] {
+	print "test a host probe runs its checker without bayt.nu..."
+	if $nu.os-info.name == "windows" { return }
+	let bayt = ($env.FILE_PWD | path dirname)
+	let dir = (mktemp -d)
+	cp -r ($bayt | path join bin) ($bayt | path join runtime) $dir
+	for checker in [httpcheck portcheck] {
+		let res = (do { ^($dir | path join bin bayt) microcheck $checker --help } | complete)
+		assert equal $res.exit_code 0 $res.stderr
+	}
+	let closed = (do { ^($dir | path join bin bayt) microcheck portcheck --port 1 } | complete)
+	assert ($closed.exit_code != 0)
+	rm -rf $dir
 	print "  ok\n"
 }

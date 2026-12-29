@@ -82,8 +82,6 @@ export def parse-portcheck-port [args: list<any>]: nothing -> string {
 }
 
 # The checkers the healthcheck templates copy into images, for host probes.
-# Short micro-retries absorb process-compose firing the first probe while a
-# service is binding its listen socket.
 export def --wrapped run-microcheck [checker: string, ...args] {
 	if $checker not-in [httpcheck portcheck] { error make {msg: $"microcheck: no stub for ($checker)"} }
 	if $nu.os-info.name == "windows" {
@@ -109,18 +107,5 @@ export def --wrapped run-microcheck [checker: string, ...args] {
 		print -e $"portcheck ($port) failed: ($res.stderr | str trim)"
 		exit 1
 	}
-	let input = $in
-	if ("--help" in $args) or ("-h" in $args) {
-		$input | run-stub $checker ...$args
-		return
-	}
-	mut last_err = ""
-	for _ in 1..10 {
-		let res = (do { $input | run-stub $checker ...$args } | complete)
-		if $res.exit_code == 0 { return }
-		$last_err = ($res.stderr | str trim)
-		sleep 50ms
-	}
-	if ($last_err | is-not-empty) { print -e $last_err }
-	exit 1
+	$in | run-stub $checker ...$args
 }

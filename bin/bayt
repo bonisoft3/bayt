@@ -3,4 +3,14 @@ set -e
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # The runtime stubs' lock sits beside them; mise reads it only from a trusted
 # config.
-MISE_TRUSTED_CONFIG_PATHS="$DIR/../runtime${MISE_TRUSTED_CONFIG_PATHS:+:$MISE_TRUSTED_CONFIG_PATHS}" exec "$DIR/../runtime/nu.toml" "$DIR/../bayt.nu" "$@"
+export MISE_TRUSTED_CONFIG_PATHS="$DIR/../runtime${MISE_TRUSTED_CONFIG_PATHS:+:$MISE_TRUSTED_CONFIG_PATHS}"
+# A host stack probes every service for as long as it is up, so a probe runs its
+# checker without loading bayt.
+case "${1:-} ${2:-}" in
+"microcheck httpcheck" | "microcheck portcheck")
+	checker=$2
+	shift 2
+	exec mise tool-stub "$DIR/../runtime/$checker.toml" "$@"
+	;;
+esac
+exec "$DIR/../runtime/nu.toml" "$DIR/../bayt.nu" "$@"
