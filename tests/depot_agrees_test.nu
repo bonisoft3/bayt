@@ -28,8 +28,10 @@ def main [] {
     assert $failed "an unplannable leaf must fail instead of silently disappearing"
   }
   let workspace = (repo-root)
-  let context = ($workspace | path join guis iris)
-  let live = ($plan | update target.database.context $context | update target.database.target release-database | update target.app.context $context)
+  let live = ($plan
+    | update target.database.context ($workspace | path join services hello)
+    | update target.database.target integrate
+    | update target.app.context ($workspace | path join services shelfie))
   let file = (mktemp --suffix .json)
   $live | to json | save -f $file
   let cli = (do { cd $workspace; ^$nu.current-exe plugins/bayt/bayt.nu depot-plan --plan $file } | complete)

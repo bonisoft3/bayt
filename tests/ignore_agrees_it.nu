@@ -32,7 +32,7 @@ def main [] {
 
   let root = (repo-root)
   test_paths_agree $root ""
-  test_paths_agree $root "guis/iris"
+  test_paths_agree $root "services/esocial-rpa"
   test_tracked_but_ignored_is_subtracted $root
   test_subdir_root_stays_on_the_walk $root
 

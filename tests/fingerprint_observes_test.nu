@@ -41,51 +41,52 @@ def private-copy [root: string]: nothing -> string {
 def main [] {
   print "Running bayt/fingerprint observation tests...\n"
 
-  let source = (repo-root)
-  # No skip arm: the image scope and the context walk have no other coverage,
-  # so a missing fixture must fail rather than silently disarm the only guard.
-  let depot = ($source | path join "guis/iris/.bayt/bayt.integrate.json")
-  assert ($depot | path exists) "guis/iris/.bayt/bayt.integrate.json is missing - this suite is the only coverage for the image scope"
-  let root = (private-copy $source)
-
   # manifest, the file a change lands in, and what reaches it.
   let cases = [
     {
-      manifest: "guis/iris/.bayt/bayt.integrate.json"
-      probe:    "guis/iris/e2e/__bayt_fp_probe__.ts"
+      manifest: "apps/truco/.bayt/bayt.integrate.json"
+      probe:    "apps/truco/tests/__bayt_fp_probe__.ts"
       via:      "its own cmds[*].srcs"
     }
     {
-      manifest: "guis/iris/.bayt/bayt.integrate.json"
-      probe:    "plugins/omnishell/src/__bayt_fp_probe__.ts"
+      manifest: "plugins/omnishell/.bayt/bayt.bundle.json"
+      probe:    "libraries/mecha/packages/client/__bayt_fp_probe__.ts"
       via:      "a cross-project :srcs view"
     }
     {
-      manifest: "guis/iris/.bayt/bayt.ci.json"
-      probe:    "guis/iris/app/__bayt_fp_probe__.ts"
+      manifest: "services/tracker/.bayt/bayt.ci.json"
+      probe:    "services/tracker/src/main/kotlin/__bayt_fp_probe__.kt"
       via:      "a same-project :srcs view"
     }
     {
-      manifest: "guis/iris/.bayt/bayt.release-crud.json"
-      probe:    "guis/iris/.bayt/Dockerfile.release-crud"
+      manifest: "apps/truco/.bayt/bayt.database.json"
+      probe:    "apps/truco/.bayt/Dockerfile.database"
       via:      "its own bayt view (the rendered recipe)"
     }
     {
-      manifest: "guis/iris/.bayt/bayt.release-crud.json"
-      probe:    "guis/iris/.bayt/Taskfile.bayt.yml"
+      manifest: "apps/truco/.bayt/bayt.database.json"
+      probe:    "apps/truco/.bayt/Taskfile.bayt.yml"
       via:      "its own bayt view (project-wide scaffolding)"
     }
     {
-      manifest: "guis/iris/.bayt/bayt.ci.json"
-      probe:    "plugins/omnishell/src/__bayt_fp_probe__.ts"
+      manifest: "services/tracker/.bayt/bayt.ci.json"
+      probe:    "libraries/pbtables/src/main/kotlin/__bayt_fp_probe__.kt"
       via:      "transitiveCrossDeps"
     }
     {
-      manifest: "guis/iris/.bayt/bayt.ci.json"
+      manifest: "services/tracker/.bayt/bayt.ci.json"
       probe:    "plugins/bayt/runtime/__bayt_fp_probe__.nu"
       via:      "an additional_context directory"
     }
   ]
+
+  let source = (repo-root)
+  # No skip arm: the image scope and the context walk have no other coverage,
+  # so a missing subject must fail rather than silently disarm the only guard.
+  for m in ($cases | get manifest | uniq) {
+    assert ($source | path join $m | path exists) $"($m) is missing - this suite is the only coverage for the image scope"
+  }
+  let root = (private-copy $source)
 
   try { for c in $cases { test_probe_moves_the_hash $root $c } } catch { |e| rm -rf $root; error make $e.rawvalue }
   rm -rf $root
