@@ -192,8 +192,30 @@ def test-direct [] {
 		assert equal $result.exit_code 0 $result.stderr
 		$result
 	}
-	let cold = (do $run test)
-	assert ($cold.stdout | str contains one.txt) $cold.stdout
+	let budget = {|verb, fuel, changed|
+		{seed: alpha, fuel: $fuel, changed: $changed} | to json | save -f budget.json
+		with-env {BAYT_UNIT_TRACE: $env.PWD, BAYT_UNIT_BUDGET: ($env.PWD | path join budget.json)} { do $run $verb }
+	}
+	let limited = (do $budget test 0 [fixture/nested/app.txt])
+	assert ($limited.stdout | str contains one.txt) $limited.stdout
+	assert ($limited.stdout | str contains ALWAYS)
+	assert not ($limited.stdout | str contains two.txt)
+	assert ($limited.stderr | str contains deferred) $limited.stderr
+	# A deferred rule must miss when the full gate follows.
+	let cold = (with-env {BAYT_UNIT_TRACE: $env.PWD} { do $run test })
+	let plan = ($cold.stderr | lines | where $it =~ '^BAYT_PLAN ' | first | str replace "BAYT_PLAN " "" | from json)
+	assert equal $plan.units.0.files [one.txt]
+	assert equal $plan.units.0.size medium
+	let events = {|result| $result.stderr | lines | where $it =~ '^BAYT_UNIT ' | each {|line| $line | str replace "BAYT_UNIT " "" | from json } }
+	assert equal (do $events $cold | get outcome) [hit pass pass]
+	let exact = (do $budget test 0 [])
+	assert equal (do $events $exact | get outcome) [hit hit pass]
+	assert (do $events $cold | all {|e| $e.ms >= 0 })
+	open config.json | upsert say.test.rules.0.size enormous | to json | save -f config.json
+	let warm = (with-env {BAYT_UNIT_TRACE: $env.PWD} { do $run test })
+	assert equal (do $events $warm | get outcome) [hit hit pass]
+	assert ($warm.stderr | str contains enormous)
+	assert ($cold.stdout | str contains two.txt) $cold.stdout
 	$env.HOST_GENERATED_FUEL = "45"
 	let options = (do $run test)
 	assert ($options.stderr | str contains "HIT test/first") $options.stderr
@@ -219,6 +241,14 @@ def test-direct [] {
 	let shared = (do $run test)
 	assert ($shared.stdout | str contains one.txt) $shared.stdout
 	assert ($shared.stdout | str contains two.txt) $shared.stdout
+	# Five units go to the mandatory checkout. The remaining five
+	# must admit exactly one of two medium integration rules.
+	let partial = (do $budget integrate 10 [fixture-neighbour/change])
+	let outcomes = (do $events $partial | get outcome)
+	assert equal ($outcomes | sort) [deferred pass pass]
+	let rest = (do $budget integrate 10 [])
+	assert equal (do $events $rest | get outcome | sort) [hit pass pass]
+	"reset" | save -f fixture-extra/shared.txt
 	let cold_int = (do $run integrate)
 	assert ($cold_int.stdout | str contains one.txt) $cold_int.stdout
 	assert ($cold_int.stdout | str contains two.txt) $cold_int.stdout
