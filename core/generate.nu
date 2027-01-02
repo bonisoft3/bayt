@@ -421,7 +421,7 @@ export def _to-yaml [data: any]: nothing -> string {
 
 
 export def custom-outputs [bundle: record]: nothing -> list<record> {
-	let reserved = ["bayt.json" "Taskfile.yml" "Taskfile.bayt.yml" "compose.yaml" "compose.bayt.yaml" "compose.bayt.ports.yaml" "process-compose.yaml" "bake.hcl" "init.gradle.kts" "depot.hcl"]
+	let reserved = ["bayt.json" "Taskfile.yml" "Taskfile.bayt.yml" "compose.yaml" "compose.bayt.yaml" "compose.bayt.ports.yaml" "process-compose.yaml" "process-compose.watch.yaml" "bake.hcl" "init.gradle.kts" "depot.hcl"]
 	let generated = [
 		...($bundle.manifest.files | columns | each { |n| $"bayt.($n).json" })
 		...($bundle.taskfile.files | columns | each { |n| $"Taskfile.($n).yaml" })
@@ -524,6 +524,9 @@ def write-bundle [bundle: record, base: string, --depot] {
 	# --- process-compose: one file per project, one process per host process.
 	if ($bundle.processCompose.file.processes | is-not-empty) {
 		atomic-write $"($prefix).bayt/process-compose.yaml" (_hash-header (_to-yaml $bundle.processCompose.file))
+	}
+	if ($bundle.processCompose.watchFile.processes | is-not-empty) {
+		atomic-write $"($prefix).bayt/process-compose.watch.yaml" (_hash-header (_to-yaml $bundle.processCompose.watchFile))
 	}
 
 	# --- skaffold

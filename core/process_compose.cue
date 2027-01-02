@@ -92,6 +92,19 @@ _publishVar: {
 	host: *true | bool
 }
 
+// File-watch rules for the host process-compose projection.
+#watchPath: close({
+	path: string & !=""
+	include?: [string, ...string]
+	exclude?: [string, ...string]
+})
+
+#watchConfig: close({
+	paths: [#watchPath, ...#watchPath]
+	debounce?: string
+	cascade?:  bool
+})
+
 // Control and passthrough for the host projection. `activate` is the host
 // process's toolchain, entrypoint and probes, where it differs from the
 // target's own `activate`, which its build cmds run under. `env` overrides
@@ -105,6 +118,7 @@ _publishVar: {
 	liveness_probe?:  {...}
 	availability?:    {...}
 	shutdown?:        {...}
+	watch?:           #watchConfig
 	// Below the project directory, where process-compose is started.
 	working_dir?: string & !~"^/" & !~"(^|/)\\.\\.?(/|$)"
 }

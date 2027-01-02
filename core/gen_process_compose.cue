@@ -233,20 +233,141 @@ import (
 		}
 	}
 
-	file: {
-		version: "0.5"
-		// Dependents stop before what they wait on, as they started after it.
-		ordered_shutdown: true
+	// Watch projections for .bayt/process-compose.watch.yaml, kept separate
+	// from `file` so launch@host (non-watch), integrate@host, and
+	// release@docker never inherit dev watchers or exit_on_skipped: false.
+	_escapePC: {
+		in:  string
+		out: strings.Replace(strings.Replace(in, "\\", "\\\\", -1), "$", "$$", -1)
+	}
+	_afterOf: {
+		for n, t in _procs {
+			let _pc = [if t["process-compose"] != _|_ {t["process-compose"]}, {}][0]
+			(n): {
+				t.entrypoint.after
+				if _pc.after != _|_ {_pc.after}
+			}
+		}
+	}
+	_watchExcludes: {
+		for n, t in _procs {
+			let _outs = [if t.outs != _|_ if t.outs.globs != _|_ {t.outs.globs}, []][0]
+			(n): (_uniqStrings & {in: list.Concat([[".bayt/**", ".task/**", ".git/**", "**/node_modules/**"], _outs])}).out
+		}
+	}
+	_hmrPC: {
+		for n, t in _procs if t.hmr != _|_ {
+			(n): #hmrProcessCompose & {
+				hmr:      t.hmr
+				hasBuild: t.taskfile != _|_
+				exclude:  _watchExcludes[n]
+			}
+		}
+	}
+	_rebaseWatchPaths: {
+		working_dir: *"" | string
+		paths:       [...#watchPath]
+		let _up = strings.Repeat("../", len([for x in strings.Split(working_dir, "/") if x != "" {x}]))
+		let _upNoSlash = strings.TrimSuffix(_up, "/")
+		out: [for wp in paths {
+			#watchPath & {
+				path: [
+					if _up == "" || strings.HasPrefix(wp.path, "/") {wp.path},
+					if wp.path == "." || wp.path == "./" {_upNoSlash},
+					"\(_up)\(strings.TrimPrefix(wp.path, "./"))",
+				][0]
+				if wp.include != _|_ {include: wp.include}
+				if wp.exclude != _|_ {exclude: wp.exclude}
+			}
+		}]
+	}
+	_svcWatch: {
+		for n, t in _procs {
+			let _pc = [if t["process-compose"] != _|_ {t["process-compose"]}, {}][0]
+			let _hmrRaw = [if _hmrPC[n] != _|_ {_hmrPC[n].restartPaths}, []][0]
+			let _hmrPaths = (_rebaseWatchPaths & {
+				if _pc.working_dir != _|_ {working_dir: _pc.working_dir}
+				paths: _hmrRaw
+			}).out
+			let _explicitPaths = [if _pc.watch != _|_ {_pc.watch.paths}, []][0]
+			let _paths = list.Concat([_hmrPaths, _explicitPaths])
+			if len(_paths) > 0 {
+				(n): #watchConfig & {
+					paths:    _paths
+					debounce: [if _pc.watch != _|_ if _pc.watch.debounce != _|_ {_pc.watch.debounce}, "300ms"][0]
+					if _pc.watch != _|_ if _pc.watch.cascade != _|_ {cascade: _pc.watch.cascade}
+				}
+			}
+		}
+	}
+	_buildWatch: {
+		for n, _ in _procs if _hmrPC[n] != _|_ if len(_hmrPC[n].rebuildPaths) > 0 {
+			(n): #watchConfig & {
+				paths:    _hmrPC[n].rebuildPaths
+				debounce: "300ms"
+				cascade:  true
+			}
+		}
+	}
+	_execHelpers: {
+		for n, t in _procs if _hmrPC[n] != _|_ for cat, rule in _hmrPC[n].execRules {
+			let _pc = [if t["process-compose"] != _|_ {t["process-compose"]}, {}][0]
+			let _act = [if _pc.activate != _|_ {_pc.activate}, t.activate][0]
+			let _actTokens = [for tk in strings.Split(_act, " ") if tk != "" {tk}]
+			let _env = (_hostEnv & {"t": t}).out
+			"\(n):watch:\(cat)": {
+				entrypoint: [for a in list.Concat([_actTokens, rule.command]) {(_escapePC & {in: a}).out}]
+				if len(_env) > 0 {
+					environment: [for k in list.SortStrings([for k, _ in _env {k}]) {"\(k)=\(strings.Replace(_env[k], "\\", "\\\\", -1))"}]
+				}
+				depends_on: (n): condition: [if _probes[n] != null {"process_healthy"}, "process_started"][0]
+				availability: {
+					restart:         "no"
+					exit_on_skipped: false
+				}
+				watch: #watchConfig & {
+					paths: (_rebaseWatchPaths & {
+						if _pc.working_dir != _|_ {working_dir: _pc.working_dir}
+						paths: rule.paths
+					}).out
+					debounce: "300ms"
+				}
+				if _pc.working_dir != _|_ {working_dir: _pc.working_dir}
+			}
+		}
+	}
+	_cascadeSeed: {
+		for n, _ in _procs if _buildWatch[n] != _|_ || len([for k, _ in _afterOf[n] if _svcWatch[k] != _|_ if [if _svcWatch[k].cascade != _|_ {_svcWatch[k].cascade}, false][0] {k}]) > 0 {
+			(n): true
+		}
+	}
+	_cStep: [
+		_cascadeSeed,
+		for i in list.Range(0, len(_procs), 1) {
+			{for n, _ in _procs if _cStep[i][n] != _|_ || len([for k, _ in _afterOf[n] if _cStep[i][k] != _|_ {k}]) > 0 {(n): true}}
+		},
+	]
+	_cascadeAffected: _cStep[len(_procs)]
+	_hasWatch:        len(_svcWatch) > 0 || len(_buildWatch) > 0 || len(_execHelpers) > 0
+
+	_renderProcesses: {
+		_watch: bool
 		processes: {
 			_clashes
 
 			// A target's build is the task a dependent reaches, run once before
 			// its process starts.
 			for n, t in _procs if t.taskfile != _|_ {
-				"\(n):build": entrypoint: ["task", "-t", ".bayt/Taskfile.yml", "bayt:\(n)"]
+				"\(n):build": {
+					entrypoint: ["task", "-t", ".bayt/Taskfile.yml", "bayt:\(n)"]
+					if _watch && _buildWatch[n] != _|_ {watch: _buildWatch[n]}
+				}
 			}
 			for c in list.SortStrings(list.Concat([for _, cs in _checker {cs}])) {
 				"bayt:\(c)": entrypoint: list.Concat([(_baytAt & {}).out, ["microcheck", c, "--help"]])
+			}
+			if _watch {
+				_execHelpers
 			}
 
 			for n, t in _procs {
@@ -254,28 +375,26 @@ import (
 				let _pc = [if t["process-compose"] != _|_ {t["process-compose"]}, {}][0]
 				let _act = [if _pc.activate != _|_ {_pc.activate}, t.activate][0]
 				let _bayt = (_baytAt & {if _pc.working_dir != _|_ {working_dir: _pc.working_dir}}).out
-				if _e.windows != _|_ || _e.linux != _|_ || _e.darwin != _|_ {
-					(n): error("\(n): process-compose has no OS selection; the entrypoint cannot carry windows/linux/darwin variants")
-				}
-				let _after = {
-					_e.after
-					if _pc.after != _|_ {_pc.after}
-				}
-				for k, _ in _after if _procs[k] == _|_ {
-					(n): error("\(n): waits on \(k), which does not run on the host")
-				}
-
-				// process-compose waits forever for health a process has no probe
-				// to report.
-				for k, c in _after if c == "healthy" if _procs[k] != _|_ if _probes[k] == null {
-					(n): error("\(n): waits for \(k) to be healthy, but \(k) has no readiness probe")
+				let _after = _afterOf[n]
+				if !_watch {
+					if _e.windows != _|_ || _e.linux != _|_ || _e.darwin != _|_ {
+						(n): error("\(n): process-compose has no OS selection; the entrypoint cannot carry windows/linux/darwin variants")
+					}
+					for k, _ in _after if _procs[k] == _|_ {
+						(n): error("\(n): waits on \(k), which does not run on the host")
+					}
+					// process-compose waits forever for health a process has no probe
+					// to report.
+					for k, c in _after if c == "healthy" if _procs[k] != _|_ if _probes[k] == null {
+						(n): error("\(n): waits for \(k) to be healthy, but \(k) has no readiness probe")
+					}
 				}
 				(n): {
 					// process-compose expands `${VAR}` at load, from the launcher's
 					// environment, and reads `$$` as `$` and `\\` as `\`. Every `$`
 					// doubled reaches the process's own shell as written, and every `\`
 					// doubled reaches its argv and environment intact.
-					entrypoint: [for a in (_argv & {do: _e.do, shell: _e.shell, activate: _act}).out {strings.Replace(strings.Replace(a, "\\", "\\\\", -1), "$", "$$", -1)}]
+					entrypoint: [for a in (_argv & {do: _e.do, shell: _e.shell, activate: _act}).out {(_escapePC & {in: a}).out}]
 					let _env = (_hostEnv & {"t": t}).out
 					if len(_env) > 0 {
 						environment: [for k in list.SortStrings([for k, _ in _env {k}]) {"\(k)=\(strings.Replace(_env[k], "\\", "\\\\", -1))"}]
@@ -284,15 +403,24 @@ import (
 						for k, c in _after {(k): condition: _processCondition[c]}
 						if t.taskfile != _|_ {"\(n):build": condition: "process_completed_successfully"}
 						for c in _checker[n] {"bayt:\(c)": condition: "process_completed_successfully"}
+						if _watch && n == "launch" for h, _ in _execHelpers if !strings.HasPrefix(h, "launch:") {(h): condition: "process_completed_successfully"}
 					}
 					if len(_waits) > 0 {depends_on: _waits}
 
 					// A process skipped because what it waits on died otherwise
 					// counts as success, and the stack's check would pass.
 					availability: {
-						exit_on_skipped: true
-						if _pc.availability != _|_ {_pc.availability}
+						if _watch {
+							if _cascadeAffected[n] != _|_ {exit_on_skipped: false}
+							if _cascadeAffected[n] == _|_ {exit_on_skipped: true}
+							if _pc.availability != _|_ {for ak, av in _pc.availability if ak != "exit_on_skipped" {(ak): av}}
+						}
+						if !_watch {
+							exit_on_skipped: true
+							if _pc.availability != _|_ {_pc.availability}
+						}
 					}
+					if _watch && _svcWatch[n] != _|_ {watch: _svcWatch[n]}
 					if _probes[n] != null {
 						readiness_probe: (_activated & {activate: _act, bayt: _bayt, probe: _probes[n]}).out
 					}
@@ -309,5 +437,25 @@ import (
 				}
 			}
 		}
+	}
+
+	// Standalone watch file: process-compose cannot flip exit_on_skipped: true
+	// to false via an overlay -f file.
+	watchFile: {
+		version: "0.5"
+		if !_hasWatch {
+			processes: {}
+		}
+		if _hasWatch {
+			ordered_shutdown: true
+			processes:        (_renderProcesses & {_watch: true}).processes
+		}
+	}
+
+	file: {
+		version: "0.5"
+		// Dependents stop before what they wait on, as they started after it.
+		ordered_shutdown: true
+		processes:        (_renderProcesses & {_watch: false}).processes
 	}
 }

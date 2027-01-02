@@ -26,4 +26,45 @@ _hmrLegacyCompose: [
 	{action: "sync", path: "../config", target: "/app/config"},
 	{action: "sync+restart", path: "../assets", target: "/app/assets"},
 ]
-Tests: hmr: [_hmrComposeCheck, _hmrLegacyCompose]
+_hmrPCExample: #hmrProcessCompose & {
+	hmr:      _hmrExample
+	hasBuild: true
+	exclude:  [".bayt/**", ".task/**"]
+}
+_hmrPCExampleCheck: {
+	restartPaths: _hmrPCExample.restartPaths & [
+		{path: "src"},
+	]
+	rebuildPaths: _hmrPCExample.rebuildPaths & [
+		{path: "package.json"},
+	]
+	execRules: _hmrPCExample.execRules & {
+		configs: {
+			paths:   [{path: "config/app.yaml"}]
+			command: ["server", "reload"]
+		}
+	}
+}
+_hmrPCLegacy: #hmrProcessCompose & {hmr: _hmrLegacy, exclude: [".bayt/**"]}
+_hmrPCLegacyCheck: {
+	restartPaths: _hmrPCLegacy.restartPaths & [{path: "assets"}]
+	rebuildPaths: _hmrPCLegacy.rebuildPaths & []
+	execRules:    close({})
+}
+_hmrPCGlob: #hmrProcessCompose & {
+	hmr: {
+		code: ["src/**/*.ts", "*.yaml", "**/*", "src/*/foo/**", "src/*", "cfg/app?.yaml", "cfg/[ab].yaml"]
+		reactions: code: "restart"
+	}
+	exclude: [".bayt/**", "**/node_modules/**", "src/gen/**", "dist/**"]
+}
+_hmrPCGlobCheck: _hmrPCGlob.restartPaths & [
+	{path: "src", include: ["**/*.ts"], exclude: ["**/node_modules/**", "gen/**"]},
+	{path: ".", include: ["*.yaml"], exclude: [".bayt/**", "**/node_modules/**", "src/gen/**", "dist/**"]},
+	{path: ".", exclude: [".bayt/**", "**/node_modules/**", "src/gen/**", "dist/**"]},
+	{path: "src", include: ["*/foo/**"], exclude: ["**/node_modules/**", "gen/**"]},
+	{path: "src", include: ["*"], exclude: ["**/node_modules/**", "gen/**"]},
+	{path: "cfg", include: ["app?.yaml"], exclude: ["**/node_modules/**"]},
+	{path: "cfg", include: ["[ab].yaml"], exclude: ["**/node_modules/**"]},
+]
+Tests: hmr: [_hmrComposeCheck, _hmrLegacyCompose, _hmrPCExampleCheck, _hmrPCLegacyCheck, _hmrPCGlobCheck]

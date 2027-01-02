@@ -357,6 +357,146 @@ _proc_host_only_svc: {
 	healthcheck: test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/health"]
 }
 
+// A project without watch declarations emits an empty watchFile.
+_proc_no_watch: len(_proc_gen.watchFile.processes) & 0
+
+// Watch projection keeps `file` untouched (exit_on_skipped: true, no watch),
+// puts rebuild watches on :build with cascade, flips exit_on_skipped: false
+// transitively, wires exec helpers into launch.depends_on, excludes outs, and
+// merges explicit process-compose.watch config.
+_proc_watch_project: #project & {
+	name:     "watch_test"
+	dir:      "apps/watch_test"
+	activate: ""
+	targets: {
+		api: healthcheck.http & {
+			expose: http: port: 8000
+			healthcheck: {port: 8000, path: "/health"}
+			taskfile: {}
+			outs: globs: ["dist/**"]
+			cmd: builtin: do: "go build -o dist/api"
+			entrypoint: do: "./dist/api"
+			hmr: {
+				code:    ["src/**/*"]
+				configs: ["cfg/app.yaml"]
+				assets:  ["public/**"]
+				tools:   ["go.mod"]
+				reactions: {
+					code: "native"
+					configs: command: ["sh", "-c", "echo $CFG"]
+					assets: "restart"
+				}
+			}
+			"process-compose": {
+				watch: {
+					paths: [{path: "extra"}]
+					debounce: "500ms"
+				}
+			}
+		}
+		worker: {
+			entrypoint: {
+				do: "worker"
+				after: api: "healthy"
+			}
+		}
+		launch: {
+			entrypoint: {
+				do: "sleep 300"
+				after: worker: "started"
+			}
+		}
+		unrelated: {
+			entrypoint: do: "unrelated"
+		}
+		sub: {
+			outs: globs: ["assets/gen/**"]
+			hmr: {
+				assets:  ["assets/**"]
+				configs: ["cfg/sub.yaml"]
+				reactions: configs: command: ["sh", "-c", "echo sub"]
+			}
+			entrypoint: do: "sub"
+			"process-compose": working_dir: "backend"
+		}
+	}
+}
+_proc_watch_gen: #processComposeGen & {project: _proc_watch_project, depManifests: {}}
+_proc_watch_base: _proc_watch_gen.file.processes
+_proc_watch_base: {
+	api: availability: exit_on_skipped: true
+	worker: availability: exit_on_skipped: true
+	launch: availability: exit_on_skipped: true
+	unrelated: availability: exit_on_skipped: true
+}
+_proc_watch_base_no_watch: (_proc_watch_base.api.watch == _|_) & (_proc_watch_base["api:build"].watch == _|_) & true
+_proc_watch: _proc_watch_gen.watchFile.processes
+_proc_watch: {
+	"api:build": watch: {
+		paths:    [{path: "go.mod"}]
+		debounce: "300ms"
+		cascade:  true
+	}
+	api: {
+		availability: exit_on_skipped: false
+		watch: {
+			paths: [
+				{path: "public", exclude: ["**/node_modules/**"]},
+				{path: "extra"},
+			]
+			debounce: "500ms"
+		}
+	}
+	"api:watch:configs": {
+		entrypoint: ["sh", "-c", "echo $$CFG"]
+		depends_on: close({api: condition: "process_healthy"})
+		availability: close({restart: "no", exit_on_skipped: false})
+		watch: {
+			paths:    [{path: "cfg/app.yaml"}]
+			debounce: "300ms"
+		}
+	}
+	worker: availability: exit_on_skipped: false
+	launch: {
+		availability: exit_on_skipped: false
+		depends_on: close({
+			worker: condition:             "process_started"
+			"api:watch:configs": condition: "process_completed_successfully"
+			"sub:watch:configs": condition: "process_completed_successfully"
+		})
+	}
+	sub: {
+		watch: paths: [{path: "../assets", exclude: ["**/node_modules/**", "gen/**"]}]
+	}
+	"sub:watch:configs": {
+		working_dir: "backend"
+		watch: paths: [{path: "../cfg/sub.yaml"}]
+	}
+	unrelated: availability: exit_on_skipped: true
+}
+
+_proc_deep_project: #project & {
+	name:     "deep"
+	dir:      "apps/deep"
+	activate: ""
+	targets: {
+		p0: {
+			taskfile: {}
+			hmr: tools: ["go.mod"]
+			entrypoint: {do: "echo p0", shell: "sh"}
+		}
+		for i in [1, 2, 3, 4, 5, 6, 7, 8, 9] {
+			"p\(i)": entrypoint: {
+				do:    "echo p\(i)"
+				shell: "sh"
+				after: "p\(i-1)": "started"
+			}
+		}
+	}
+}
+_proc_deep_watch: (#processComposeGen & {project: _proc_deep_project, depManifests: {}}).watchFile.processes
+_proc_deep_check: _proc_deep_watch.p9.availability.exit_on_skipped & false
+
 Tests: process_compose: {
 	host:       _proc
 	task:       _proc_tf
@@ -371,4 +511,5 @@ Tests: process_compose: {
 	bare:       [_proc_bare, _proc_bare_image]
 	auth:       [_proc_auth, _proc_auth_compose]
 	host_only:  [_proc_host_only_pc, _proc_host_only_no_ep, _proc_host_only_ex, _proc_host_only_svc]
+	watch:      [_proc_no_watch, _proc_watch_base_no_watch, _proc_watch, _proc_deep_check]
 }

@@ -7,7 +7,10 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
 import unittest
+import urllib.request
+import uuid
 
 ROOT = Path(__file__).resolve().parents[3]
 RUNTIME = ROOT / 'plugins/bayt/runtime'
@@ -48,7 +51,7 @@ class ProcessCompose(unittest.TestCase):
                         BAYT_CACHE_DIR=str(self.base / 'cache'),
                         BAYT_CACHE_URL='', BAYT_CACHE_REGISTRY='', BAYT_CACHE_TOKEN='')
 
-    def generate(self, check, after=None, server=SERVER):
+    def generate(self, check, after=None, server=SERVER, extra_targets=None):
         targets = {
             'server': server,
             # Its build copies the input the check then reads.
@@ -59,6 +62,8 @@ class ProcessCompose(unittest.TestCase):
                 'after': after if after is not None else {'server': 'healthy'},
             }},
         }
+        if extra_targets:
+            targets.update(extra_targets)
         project = {'name': 'fixture', 'dir': '', 'activate': '', 'targets': targets}
         source = self.base / 'fixture.cue'
         source.write_text('''package fixture
@@ -71,6 +76,7 @@ out: {
  root: (b.#taskfileGen & {project:p, depManifests:{}}).root
  bayt: (b.#taskfileGen & {project:p, depManifests:{}}).bayt_root
  processes: (b.#processComposeGen & {project:p, depManifests:{}}).file
+ watchProcesses: (b.#processComposeGen & {project:p, depManifests:{}}).watchFile
 }
 ''')
         data = json.loads(subprocess.check_output(
@@ -85,6 +91,8 @@ out: {
         (folder / 'Taskfile.bayt.yml').write_text(json.dumps(data['bayt']))
         (folder / 'Taskfile.yml').write_text(json.dumps(data['root']))
         (folder / 'process-compose.yaml').write_text(json.dumps(data['processes']))
+        if data['watchProcesses']['processes']:
+            (folder / 'process-compose.watch.yaml').write_text(json.dumps(data['watchProcesses']))
         (self.project / 'Taskfile.yml').write_text(json.dumps({
             'version': '3', 'includes': {'bayt': {'taskfile': './.bayt/Taskfile.bayt.yml', 'dir': '.'}}}))
         return data['processes']
@@ -158,6 +166,128 @@ out: {
         result = self.run_integrate()
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.project / 'result.txt').exists())
+
+    def _pc(self, *args, timeout=20, **env):
+        return subprocess.run(
+            ['mise', 'tool-stub', str(SAYT / 'process-compose.toml'), *args],
+            cwd=self.project, env=dict(self.env, PC_DISABLE_TUI='true', **env),
+            text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout)
+
+    def _wait(self, pred, timeout=12.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                val = pred()
+                if val:
+                    return val
+            except Exception:
+                pass
+            time.sleep(0.15)
+        return None
+
+    def _proc_list(self, sock):
+        res = self._pc('-U', '-u', str(sock), 'process', 'list', '-o', 'json', timeout=10)
+        if res.returncode != 0:
+            return None
+        idx = res.stdout.find('[')
+        if idx == -1:
+            return None
+        return {p['name']: p for p in json.loads(res.stdout[idx:])}
+
+    def test_watch_rebuild_cascade_and_failure_recovery(self):
+        (self.project / 'input.txt').write_text('v1')
+        server = {
+            'expose': {'http': {'port': 8000, 'env': 'PORT', 'host': 18741}},
+            'healthcheck': {'port': 8000, 'path': '/staged.txt', 'interval': '1s', 'start_period': '10s'},
+            'taskfile': {'incremental': False, 'run': 'always'},
+            'srcs': {'globs': ['input.txt']},
+            'outs': {'globs': ['staged.txt']},
+            'cmd': {'build': {'shell': 'sh', 'do': 'test "$(cat input.txt)" != "FAIL" && cp input.txt staged.txt'}},
+            'hmr': {'tools': ['input.txt']},
+            'entrypoint': {'do': 'exec python3 -m http.server "$PORT" --bind 127.0.0.1', 'shell': 'sh'},
+            'dockerfile': {'from': {'name': 'python:3'}},
+        }
+        downstream = {
+            'entrypoint': {
+                'shell': 'sh',
+                'do': 'python3 -c "import os, urllib.request; open(\'ds.log\', \'a\').write(urllib.request.urlopen(os.environ[\'URL\']).read().decode().strip()+\'\\n\')" && exec sleep 300',
+                'env': {'URL': {'peer': 'server', 'port': 'http', 'prefix': 'http://', 'suffix': '/staged.txt'}},
+                'after': {'server': 'healthy'},
+            },
+        }
+        self.generate('true', server=server, extra_targets={'downstream': downstream})
+        sock = Path('/tmp') / f'pcw-{uuid.uuid4().hex[:8]}.sock'
+        log = self.base / 'pc-watch.log'
+        try:
+            up = self._pc('-U', '-u', str(sock), '-D', '-t=false', '-L', str(log),
+                          '-f', '.bayt/process-compose.watch.yaml', 'up', 'downstream')
+            self.assertEqual(up.returncode, 0, up.stdout + up.stderr + (log.read_text() if log.exists() else ''))
+
+            def fetch():
+                return urllib.request.urlopen('http://127.0.0.1:18741/staged.txt', timeout=2).read().decode().strip()
+
+            self.assertTrue(self._wait(lambda: fetch() == 'v1' and (self.project / 'ds.log').exists()))
+            p1 = self._proc_list(sock)['server']['pid']
+
+            (self.project / 'input.txt').write_text('v2')
+            self.assertTrue(self._wait(lambda: fetch() == 'v2' and 'v2' in (self.project / 'ds.log').read_text().splitlines()))
+            self.assertNotEqual(self._proc_list(sock)['server']['pid'], p1)
+
+            # Failing rebuild skips dependents but keeps the daemon alive for recovery.
+            (self.project / 'input.txt').write_text('FAIL')
+            self.assertTrue(
+                self._wait(lambda: (pl := self._proc_list(sock)) and pl['server:build']['status'] == 'Completed' and pl['server:build']['exit_code'] != 0),
+                f'expected failed build; procs={self._proc_list(sock)} log={log.read_text() if log.exists() else ""}',
+            )
+            self.assertTrue(sock.exists())
+
+            (self.project / 'input.txt').write_text('v3')
+            self.assertTrue(self._wait(lambda: fetch() == 'v3' and 'v3' in (self.project / 'ds.log').read_text().splitlines()))
+        finally:
+            self._pc('-U', '-u', str(sock), 'down')
+            sock.unlink(missing_ok=True)
+
+    def test_watch_exec_helper_without_restarting_service(self):
+        (self.project / 'cfg.txt').write_text('c1')
+        (self.project / 'src' / 'gen').mkdir(parents=True)
+        (self.project / 'src' / 'gen' / 'out.txt').write_text('g1')
+        server = {
+            'expose': {'http': {'port': 8000, 'env': 'PORT', 'host': 18742}},
+            'healthcheck': {'port': 8000, 'path': '/cfg.txt', 'interval': '1s', 'start_period': '10s'},
+            'outs': {'globs': ['src/gen/**']},
+            'hmr': {
+                'assets':  ['src/**'],
+                'configs': ['cfg.txt'],
+                'reactions': {
+                    'assets': 'restart',
+                    'configs': {'command': ['sh', '-c', 'cat cfg.txt >> exec.log']},
+                },
+            },
+            'entrypoint': {'do': 'exec python3 -m http.server "$PORT" --bind 127.0.0.1', 'shell': 'sh'},
+            'dockerfile': {'from': {'name': 'python:3'}},
+        }
+        launch = {
+            'entrypoint': {'shell': 'sh', 'do': 'exec sleep 300', 'after': {'server': 'healthy'}},
+        }
+        self.generate('true', server=server, extra_targets={'launch': launch})
+        sock = Path('/tmp') / f'pcw-{uuid.uuid4().hex[:8]}.sock'
+        log = self.base / 'pc-exec.log'
+        try:
+            up = self._pc('-U', '-u', str(sock), '-D', '-t=false', '-L', str(log),
+                          '-f', '.bayt/process-compose.watch.yaml', 'up', 'launch')
+            self.assertEqual(up.returncode, 0, up.stdout + up.stderr + (log.read_text() if log.exists() else ''))
+            self.assertTrue(self._wait(lambda: (p := self._proc_list(sock)) and p.get('launch', {}).get('status') == 'Running' and (self.project / 'exec.log').exists()))
+            pid = self._proc_list(sock)['server']['pid']
+            # Nested build output under watched root is excluded and must not restart.
+            (self.project / 'src' / 'gen' / 'out.txt').write_text('g2')
+            time.sleep(0.8)
+            self.assertEqual(self._proc_list(sock)['server']['pid'], pid)
+            (self.project / 'cfg.txt').write_text('c2')
+            self.assertTrue(self._wait(lambda: 'c2' in (self.project / 'exec.log').read_text()))
+            self.assertEqual(self._proc_list(sock)['server']['pid'], pid)
+        finally:
+            self._pc('-U', '-u', str(sock), 'down')
+            sock.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':
